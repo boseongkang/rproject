@@ -1,0 +1,116 @@
+---
+title: "Customer Segmentation, Retention, and a $1 Million Marketing Plan"
+subtitle: "dunnhumby Complete Journey: PCA, k-means, and logistic regression"
+author: "Boseong Kang"
+date: last-modified
+format:
+  html:
+    toc: true
+    code-fold: false
+    embed-resources: true
+execute:
+  echo: true
+  warning: false
+  message: false
+---
+
+```{r}
+#| label: setup
+#| include: false
+library(completejourney)
+library(tidyverse)
+library(lubridate)
+library(knitr)
+
+# All analysis code lives in R/ so that the summary and budget sections at the
+# top of the report can use results that are computed before they are shown.
+source("R/01_build_customer_data.R")
+```
+
+# Part 1: The business question
+
+The company wants to identify customers who are valuable, customers who have growth potential, and customers for whom expensive marketing is unlikely to be worthwhile, so that a fixed marketing budget of $1,000,000 can be prioritized.
+
+| Element | Definition |
+|---|---|
+| Unit of analysis | One household (`household_id`) |
+| Observation period | January 1 to September 30, 2017 (features) |
+| Holdout period | October 1 to December 31, 2017 (outcome) |
+| Outcome | `retained = 1` if the household made at least one purchase in the holdout period, otherwise 0 |
+
+Every feature is computed from the observation period only, and recency is measured from September 30. Nothing from October to December enters a feature, so the model only uses information the company would have had on September 30.
+
+# Part 2: Customer level data
+
+## Source data
+
+The project uses the full transaction table from `get_transactions()` rather than `transactions_sample`. The sample keeps only a small part of each household's purchases, so a household could look like it did not return in the holdout period only because its holdout purchases were not sampled. The full table removes that problem.
+
+```{r}
+#| label: data-checks
+data_checks |>
+  kable(caption = "Full transaction table before filtering")
+```
+
+`r if (data_checks$rows_after_2017 > 0) paste0(format(data_checks$rows_after_2017, big.mark = ","), " rows fall after December 31, 2017 and are excluded so that the holdout period is exactly three months. ") else ""`Rows with a sales value or quantity of zero or less (`r format(data_checks$rows_nonpositive_sales, big.mark = ",")` with sales value of zero or less) are not purchases and are removed before any feature is computed.
+
+## Product roll up
+
+Products are rolled up in three ways using the `products` table:
+
+1. **Department.** Spending share in the six largest departments by total spending (`r paste(str_to_title(top_departments), collapse = ", ")`), with everything else grouped as Other. These shares describe what kind of shopping trip a household makes.
+2. **Product category.** The number of distinct categories a household buys measures how broad its engagement is.
+3. **Brand.** National brand versus private label: the share of spending on the store's private label brand.
+
+## Features
+
+```{r}
+#| label: feature-table
+tribble(
+  ~Feature, ~Meaning, ~`Why it may matter`,
+  "recency", "Days from the last purchase to September 30", "Recent customers may be more engaged",
+  "tenure", "Days from the first purchase to September 30", "Separates new households from established ones",
+  "frequency", "Number of shopping trips (baskets)", "Repeat behavior may indicate loyalty",
+  "active_weeks", "Number of weeks with a purchase", "Regularity of shopping",
+  "monetary", "Total spending", "Historical customer value",
+  "avg_basket", "Spending per trip", "Large stock up trips versus small top up trips",
+  "items", "Total units bought", "Volume",
+  "product_diversity", "Distinct products bought", "Breadth of engagement",
+  "category_count", "Distinct product categories", "Breadth of interests",
+  "department_count", "Distinct departments", "Whole store versus narrow use",
+  "store_count", "Distinct stores visited", "Convenience versus destination shopping",
+  "promo_item_share", "Share of items bought with a retail discount", "Promotion sensitivity",
+  "coupon_item_share", "Share of items bought with a coupon", "Coupon use",
+  "discount_share", "Discounts as a share of the price before discounts", "Overall deal seeking",
+  "private_label_share", "Share of spending on private label products", "Price sensitivity",
+  "share_*", "Spending share by department", "What the household shops for",
+  "campaigns_received", "Campaigns that started by September 30 and included the household", "Past marketing exposure",
+  "family_size", "Household size (demographics, when available)", "Size of the household's needs"
+) |>
+  kable(caption = "Customer features (observation period only)")
+```
+
+## The customer table
+
+```{r}
+#| label: customer-summary
+tibble(
+  households = nrow(customers),
+  retained = sum(customers$retained),
+  return_rate = round(mean(customers$retained), 3),
+  with_demographics = sum(customers$has_demographics)
+) |>
+  kable(caption = "One row per household active in the observation period")
+
+customers |>
+  select(recency, frequency, monetary, avg_basket, product_diversity,
+         category_count, discount_share, private_label_share) |>
+  pivot_longer(everything(), names_to = "feature") |>
+  group_by(feature) |>
+  summarise(min = min(value), median = median(value), mean = mean(value),
+            max = max(value), .groups = "drop") |>
+  mutate(across(where(is.numeric), \(x) round(x, 2))) |>
+  kable(caption = "Distribution of the main behavioral features")
+```
+
+`r nrow(customers)` households made at least one purchase in the observation period, and `r round(100 * mean(customers$retained), 1)`% of them returned in the holdout period. Demographics are available for only `r sum(customers$has_demographics)` of them (`r round(100 * mean(customers$has_demographics), 1)`%), so demographic variables are used to describe segments and in a secondary model, not in the main analysis, which would otherwise drop most households.
