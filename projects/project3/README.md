@@ -4,7 +4,7 @@ Math 167R, San Jose State University. Boseong Kang.
 
 **Question:** What kinds of customers does a grocery retailer have, which of them will come back, and how should a marketing budget of 1,000,000 dollars be divided among them?
 
-**Full report:** [`project3.html`](project3.html) (download and open in a browser; all figures are embedded). Source: [`project3.qmd`](project3.qmd).
+**Full report:** <https://boseongkang.github.io/rproject/projects/project3/project3.html> (opens in the browser). The same file is [`project3.html`](project3.html) in this folder; GitHub does not display an HTML file of this size, so use the link or download the file. Source: [`project3.qmd`](project3.qmd).
 
 ## Summary
 
@@ -58,6 +58,7 @@ This project lives in the course repository [`boseongkang/rproject`](https://git
 ```
 rproject/
 ├── README.md              course index with links to each project
+├── .nojekyll              tells GitHub Pages to serve the files as they are
 ├── projects/
 │   ├── project1/          Project 1 (Central Limit Theorem study)
 │   └── project3/          this project
@@ -69,7 +70,9 @@ rproject/
 │       └── output/
 ```
 
-Project 2 (Yelp New Orleans) is in its own repository, [`boseongkang/yelp`](https://github.com/boseongkang/yelp), because it is published as a GitHub Pages site.
+The repository is served with GitHub Pages from the `main` branch, which is how the rendered report linked at the top opens in the browser.
+
+Project 2 (Yelp New Orleans) is in its own repository, [`boseongkang/yelp`](https://github.com/boseongkang/yelp), which has its own GitHub Pages site.
 
 Parts 1 and 2 were committed first as a progress checkpoint, and the remaining parts were committed after the full report was rendered and checked.
 
