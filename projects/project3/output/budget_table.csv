@@ -1,0 +1,5 @@
+segment,allocation,action,percent,households,household_pct,predicted_return,return_rate,spend_pct,budget_index
+VIP loyal,250000,Recognition and relevant offers in categories they already buy; no broad discounts,0.25,942,0.3851185609157809,0.9933881454716169,0.9957537154989384,0.7348239310015539,0.6491507430997876
+Growth regulars,450000,"Cross selling into categories they do not buy yet, with targeted incentives",0.45,759,0.31030253475061326,0.9676706826334786,0.9736495388669302,0.15449116883775818,1.450197628458498
+Valuable but slipping,250000,Targeted win back offers based on what they bought before,0.25,290,0.11856091578086672,0.9568471971126353,0.9448275862068966,0.09315645410450167,2.1086206896551722
+Low engagement,50000,Low cost automated reminders and seasonal campaigns only,0.05,455,0.18601798855273916,0.7799687189680439,0.778021978021978,0.017528446056186205,0.2687912087912088

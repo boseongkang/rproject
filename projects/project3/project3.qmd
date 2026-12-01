@@ -21,11 +21,319 @@ library(completejourney)
 library(tidyverse)
 library(lubridate)
 library(knitr)
+options(knitr.kable.NA = "")
 
 # All analysis code lives in R/ so that the summary and budget sections at the
 # top of the report can use results that are computed before they are shown.
 source("R/01_build_customer_data.R")
+source("R/02_pca_kmeans.R")
+source("R/03_logistic.R")
+source("R/04_budget.R")
+
+# Helpers for inline numbers in the text
+ld <- function(variable, pc) round(pca_loadings[[pc]][pca_loadings$variable == variable], 2)
+pv <- function(pc) round(100 * pca_variance$proportion[pca_variance$component == pc], 1)
+kd <- function(k, col) kmeans_diagnostics[[col]][kmeans_diagnostics$k == k]
+sp <- function(seg, col) segment_profiles[[col]][segment_profiles$segment == seg]
+cp <- function(cl, col) cluster_profiles[[col]][cluster_profiles$cluster == cl]
+tm <- function(cut, col) test_metrics[[col]][test_metrics$cutoff == cut]
+co <- function(term, col = "estimate") base_coefficients[[col]][base_coefficients$term == term]
+segp <- function(seg, col) segment_performance[[col]][segment_performance$segment == seg]
+mc <- function(model, col) model_comparison[[col]][model_comparison$model == model]
+sv <- function(seg, col) segment_value[[col]][segment_value$segment == seg]
+bt <- function(seg, col) budget_table[[col]][budget_table$segment == seg]
+cc <- function(seg, grp, col) campaign_check[[col]][campaign_check$segment == seg & campaign_check$campaign == grp]
+gp <- function(seg) abs(round(campaign_gap$gap_points[campaign_gap$segment == seg], 1))
+rk <- function(seg, col) risk_by_segment[[col]][risk_by_segment$segment == seg]
+pct <- function(x, d = 1) paste0(formatC(100 * x, format = "f", digits = d), "%")
+fmt_n <- function(x) format(round(x), big.mark = ",", scientific = FALSE, trim = TRUE)
+usd <- function(x) paste0("\\$", fmt_n(x))
+usd2 <- function(x) paste0("\\$", formatC(x, format = "f", digits = 2, big.mark = ","))
+ptxt <- function(p) if (p < 0.001) "p < 0.001" else paste0("p = ", signif(p, 2))
+f2 <- function(x) formatC(x, format = "f", digits = 2)
+lf <- function(variable, pc) f2(ld(variable, pc))
+and_list <- function(x) paste0(paste(head(x, -1), collapse = ", "), ", and ", tail(x, 1))
+
+# Turn a wide profile table on its side so that it fits the page
+flip <- function(df, id) {
+  df |>
+    mutate(across(-all_of(id), as.character)) |>
+    pivot_longer(-all_of(id), names_to = "Measure", values_to = "value") |>
+    pivot_wider(names_from = all_of(id), values_from = value)
+}
+
+pc1_engagement <- c(ld("category_count", "PC1"), ld("log_frequency", "PC1"), ld("log_monetary", "PC1"),
+                    ld("log_product_diversity", "PC1"), ld("active_weeks", "PC1"))
+
+# Equal split by segment (one share per segment)
+eq <- 1 / nrow(segment_value)
+
+# VIP households that received none of the campaigns in the data
+vip_none_n <- cc("VIP loyal", "No campaign", "households")
+vip_none_rate <- cc("VIP loyal", "No campaign", "return_rate")
+vip_none_txt <- if (vip_none_rate == 1) paste0("all ", vip_none_n) else paste0(pct(vip_none_rate), " of the ", vip_none_n)
+
+# Small clusters that appear at k = 4 and k = 5 (described in Part 4)
+fuel_cluster <- small_clusters |> filter(k == 4) |> slice_max(fuel_share, n = 1, with_ties = FALSE)
+coupon_cluster <- small_clusters |> filter(k == 5) |> slice_max(coupon_share, n = 1, with_ties = FALSE)
+
+# Valuable but slipping households, by whether a campaign ran for them in Oct to Dec
+sr <- function(in_campaign, col) slipping_recovery[[col]][slipping_recovery$campaign_in_holdout == in_campaign]
+
+# k that the rule would choose with another minimum cluster size
+mk <- function(minimum) min_size_check$chosen_k[min_size_check$minimum == minimum]
+
+# October to December spending relative to July to September, by segment
+rb <- function(seg, col = "q4_over_q3") segment_rebound[[col]][segment_rebound$segment == seg]
+
+# Share of flagged and not flagged households that did not return, by segment
+fc <- function(seg, is_flagged, col) flag_check[[col]][flag_check$segment == seg & flag_check$flagged == is_flagged]
+flag_segments <- c("Growth regulars", "Valuable but slipping", "Low engagement")
+
+# Households in ten groups by January to September spending (group 1 spent the most)
+vg <- function(groups, col) sum(value_groups[[col]][value_groups$spend_group %in% groups])
+top_groups <- 1:2
+bottom_groups <- 9:10
+
+# Each segment's budget against what the segment spent in 2017
+bs <- function(seg, col) budget_vs_spend[[col]][budget_vs_spend$segment == seg]
+sc <- function(seg, multiple, col = "budget_share_of_year_spend") {
+  scale_check[[col]][scale_check$segment == seg & scale_check$base_multiple == multiple]
+}
+# Percent with two significant digits, for shares that can be far below 1%
+pct2 <- function(x) {
+  v <- 100 * x
+  d <- pmax(0, 1 - floor(log10(v)))
+  paste0(mapply(\(v, d) formatC(v, format = "f", digits = d), v, d), "%")
+}
+
+# The strategy and assumptions sections state these as facts in the text
+stopifnot(vg(bottom_groups, "did_not_return") > vg(top_groups, "did_not_return"),
+          vg(top_groups, "holdout_spend_pct") > vg(bottom_groups, "holdout_spend_pct"),
+          return_stakes$slipping_returned_shortfall > 0,
+          bs("Growth regulars", "per_dollar_vs_vip") > 1, bs("Valuable but slipping", "per_dollar_vs_vip") > 1,
+          bs("Growth regulars", "per_household_vs_vip") > 1, bs("Valuable but slipping", "per_household_vs_vip") > 1)
+
+# Part 5 states these as facts in the text, so stop if the data ever say otherwise
+stopifnot(sp("Valuable but slipping", "median_holdout_pace") > sp("Valuable but slipping", "median_q3_pace"),
+          sr(FALSE, "holdout_pace") > sr(FALSE, "q3_pace"),
+          sr(TRUE, "holdout_pace") > sr(TRUE, "q3_pace"),
+          rb("Valuable but slipping") > 1, rb("Low engagement") > 1,
+          rb("Valuable but slipping", "q3_change") == min(segment_rebound$q3_change),
+          all(sapply(flag_segments, \(s) fc(s, TRUE, "left_rate") > fc(s, FALSE, "left_rate"))),
+          all(sapply(flag_segments, \(s) fc(s, TRUE, "test_left_rate") > fc(s, FALSE, "test_left_rate"))))
 ```
+
+# Executive summary
+
+A retailer wants to spend a $1,000,000 marketing budget on the customers where it will add the most long term value. Using the full dunnhumby Complete Journey transactions for `r fmt_n(nrow(customers))` households, I built one row per household from January to September 2017 and checked who returned from October to December. `r pct(mean(customers$retained))` of households returned, so the useful questions are which households are at risk and where marketing can change behavior, not simply who will come back.
+
+PCA shows that one dimension, overall engagement (how often, how much, and how broadly a household shops), explains `r pv("PC1")`% of the variation. K-means splits households into high, middle, and low engagement, and adding a spending trend rule gives four business segments: **VIP loyal** (`r pct(sv("VIP loyal", "household_pct"))` of households, `r pct(sv("VIP loyal", "spend_pct"))` of spending), **Growth regulars**, **Valuable but slipping** (households whose July to September spending pace fell to a median of `r round(100 * sp("Valuable but slipping", "median_spend_trend"))`% of their earlier pace), and **Low engagement**. A logistic regression predicts return with a test AUC of `r round(tm(chosen_cutoff, "auc"), 2)`, driven by recency and frequency.
+
+I recommend an unequal budget aimed at long term value: `r pct(bt("Growth regulars", "percent"), 0)` to Growth regulars, `r pct(bt("Valuable but slipping", "percent"), 0)` to Valuable but slipping, `r pct(bt("VIP loyal", "percent"), 0)` to VIP loyal, and `r pct(bt("Low engagement", "percent"), 0)` to Low engagement. VIP customers produce most of the spending, but `r pct(sv("VIP loyal", "return_rate"))` of them return, including `r vip_none_txt` VIP households that received no campaign at all, so the largest share goes where marketing can still change behavior. Every segment keeps a randomly chosen 10% control group so the company can measure whether the spending caused additional purchases.
+
+The analysis code is in four R scripts in the `R/` folder. The report runs them before any result is shown, and they are reproduced in the appendix. The code shown inside each section mainly turns their results into tables and figures.
+
+# Marketing strategy and $1 million budget
+
+## Strategy: maximize long term customer value
+
+The goal is to increase total spending, not only the number of households that return. Almost all households already return, so a plan judged only on return rates would spend most of its money on households that need no help. The plan protects the segment that produces most of the spending, invests most where households have room to buy more, tries to recover households whose spending is falling, and keeps contact with the least engaged households as cheap as possible.
+
+The project offers three strategies: maximize long term customer value, reduce customer churn, or minimize marketing costs. The plan follows the first, and the figure shows why it fits these data. Households are ranked by their January to September spending and cut into ten groups of equal size.
+
+```{r}
+#| label: fig-value-and-churn
+#| fig-cap: "Households in ten groups of equal size by January to September spending: each group's share of spending and of the households that did not return"
+#| fig-width: 8
+#| fig-height: 6.5
+value_groups |>
+  transmute(spend_group,
+            `Share of January to September spending` = spend_pct,
+            `Share of October to December spending` = holdout_spend_pct,
+            `Share of the households that did not return from October to December` = did_not_return_pct) |>
+  pivot_longer(-spend_group, names_to = "measure", values_to = "share") |>
+  mutate(measure = fct_inorder(measure)) |>
+  ggplot(aes(x = factor(spend_group), y = share)) +
+  geom_col(fill = "steelblue") +
+  geom_text(aes(label = pct(share)), vjust = -0.4, size = 3.2) +
+  facet_wrap(~ measure, ncol = 1) +
+  scale_y_continuous(labels = scales::percent, expand = expansion(mult = c(0, 0.2))) +
+  labs(x = "Group of households (1 = highest spending from January to September)", y = NULL) +
+  theme_minimal()
+```
+
+1. **Spending is concentrated.** The top two groups (`r pct(vg(top_groups, "households") / nrow(customers), 0)` of households) produced `r pct(vg(top_groups, "spend_pct"))` of January to September spending. The bottom two groups produced `r pct(vg(bottom_groups, "spend_pct"))`.
+2. **It stays with the same households.** October to December was not used to form the groups, and in those months the same top two groups produced `r pct(vg(top_groups, "holdout_spend_pct"))` of spending. The data cover one year, so they cannot show a longer period than this.
+3. **The households that leave are at the other end.** `r vg(bottom_groups, "did_not_return")` of the `r return_stakes$did_not_return` households that did not return are in the bottom two groups, and `r vg(top_groups, "did_not_return")` are in the top two. Together the `r return_stakes$did_not_return` households held `r pct(return_stakes$spend_pct_not_returned)` of January to September spending. If every one of them had come back and spent at its own January to September pace, October to December spending would have been `r pct(return_stakes$pace_not_returned_pct)` higher (`r usd(return_stakes$pace_not_returned)` in this sample). That `r pct(return_stakes$pace_not_returned_pct)` is what a plan aimed only at churn has to work with.
+4. **Returning is not the same as keeping the spending.** `r return_stakes$slipping_returned` of the `r sv("Valuable but slipping", "households")` Valuable but slipping households returned, so a churn measure counts them as kept. From October to December they spent `r usd(return_stakes$slipping_returned_shortfall)` less than three months at their own January to September pace, which is `r round(return_stakes$shortfall_over_pace_not_returned, 1)` times what all `r return_stakes$did_not_return` households that left had been spending.
+
+Minimizing marketing costs is a limit on the plan, not its goal, because the budget is fixed at $1,000,000. The plan applies it where spending is smallest: Low engagement produces `r pct(sv("Low engagement", "spend_pct"))` of spending and receives `r pct(bt("Low engagement", "percent"), 0)` of the budget, which is `r round(bt("Low engagement", "budget_index"), 1)` times an equal amount per household.
+
+## A first hypothesis that the data did not support
+
+My first idea was that ordinary customers visit mainly when there are sales, while VIP customers keep returning because the store rewards them for their high spending. If that were true, the budget should go mostly to VIP customers to protect that loyalty. I checked both parts against the data, and neither is supported.
+
+```{r}
+#| label: hypothesis-evidence
+segment_value |>
+  transmute(Segment = segment,
+            Households = households,
+            `Share of households` = pct(household_pct),
+            `Share of Jan to Sep spending` = pct(spend_pct),
+            `Share of Oct to Dec spending` = pct(holdout_spend_pct),
+            `Items bought on promotion` = pct(promo_share),
+            `Campaigns received (mean)` = round(campaigns_mean, 1),
+            `Return rate` = pct(return_rate)) |>
+  kable(caption = paste0("Evidence by segment (the data contain ", n_campaigns, " campaigns)"))
+
+campaign_check |>
+  mutate(return_rate = pct(return_rate)) |>
+  pivot_wider(names_from = campaign, values_from = c(households, return_rate)) |>
+  select(segment, `households_No campaign`, `return_rate_No campaign`,
+         `households_At least one campaign`, `return_rate_At least one campaign`) |>
+  kable(col.names = c("Segment", "Households with no campaign", "Their return rate",
+                      "Households with at least one campaign", "Their return rate"),
+        caption = paste0("Return rate by whether the household received any of the store's ", n_campaigns, " campaigns"))
+```
+
+1. **Ordinary customers are not more sale driven.** The share of items bought on promotion is almost the same in every segment (`r pct(min(segment_value$promo_share))` to `r pct(max(segment_value$promo_share))`).
+2. **VIP customers come back with or without campaigns.** The store already sends VIP households the most campaigns (`r round(sv("VIP loyal", "campaigns_mean"), 1)` of its `r n_campaigns` campaigns on average, against `r round(sv("Low engagement", "campaigns_mean"), 1)` for Low engagement). But `r vip_none_txt` VIP loyal households that received no campaign at all returned, against `r pct(cc("VIP loyal", "At least one campaign", "return_rate"))` of the VIP households that received at least one. Inside the other segments the two groups also differ little: by `r gp("Growth regulars")` percentage points in Growth regulars and `r gp("Valuable but slipping")` in Valuable but slipping. The gap is larger in Low engagement (`r gp("Low engagement")` points), but only `r cc("Low engagement", "At least one campaign", "households")` Low engagement households received a campaign. The logistic model in Part 6 agrees: the number of campaigns received before October adds nothing to the prediction (`r ptxt(co("campaigns_received", "p.value"))`).
+
+**What this changes.** Spending the most on the customers who are most likely to return would mostly pay for purchases that would have happened anyway. The money should go where marketing can change behavior: households with room to buy more and valuable households whose spending is falling. VIP customers still deserve protection because they produce `r pct(sv("VIP loyal", "spend_pct"))` of all spending, but through recognition and relevant offers rather than the largest share of the budget.
+
+Two cautions apply. The group of VIP households without any campaign is small (`r vip_none_n` households), and campaigns were not assigned at random (the most engaged households received far more of them, as the first table shows). The comparison therefore shows that there is no sign that campaigns are what brings VIP households back; it does not measure the effect of a campaign. The experiment at the end of this section is designed to measure that effect directly.
+
+```{r}
+#| label: fig-equal-vs-value
+#| fig-cap: "Share of households, share of spending, an equal split, and the recommended budget by segment"
+#| fig-width: 8
+#| fig-height: 4.5
+segment_value |>
+  left_join(budget_table |> select(segment, percent), by = "segment") |>
+  select(segment, `Share of households` = household_pct,
+         `Share of Jan to Sep spending` = spend_pct,
+         `Equal split by segment` = equal_budget_pct,
+         `Recommended budget` = percent) |>
+  pivot_longer(-segment, names_to = "measure", values_to = "share") |>
+  mutate(measure = fct_inorder(measure)) |>
+  ggplot(aes(x = segment, y = share, fill = measure)) +
+  geom_col(position = "dodge") +
+  scale_y_continuous(labels = scales::percent) +
+  labs(x = NULL, y = NULL, fill = NULL) +
+  theme_minimal() +
+  theme(legend.position = "bottom")
+```
+
+## Budget allocation
+
+```{r}
+#| label: budget-table
+justification <- c(
+  "VIP loyal" = paste0("Produces ", pct(sv("VIP loyal", "spend_pct")), " of spending; ", pct(sv("VIP loyal", "return_rate")), " return, including ", vip_none_txt, " households that received no campaign, so the money protects value instead of buying returns that would happen anyway"),
+  "Growth regulars" = paste0("Returns reliably (", pct(sv("Growth regulars", "return_rate")), ") but buys a median of ", sv("Growth regulars", "median_products"), " products against ", sv("VIP loyal", "median_products"), " for VIP loyal; the most room to grow among regular shoppers"),
+  "Valuable but slipping" = paste0("Spent more per household than Growth regulars, but its July to September pace fell to a median of ", round(100 * sp("Valuable but slipping", "median_spend_trend")), "% of its earlier pace; the segment holds ", pct(sv("Valuable but slipping", "spend_pct")), " of spending"),
+  "Low engagement" = paste0("Lowest return rate (", pct(sv("Low engagement", "return_rate")), ") but only ", pct(sv("Low engagement", "spend_pct")), " of spending; contact must stay cheap")
+)
+
+budget_table |>
+  mutate(justification = justification[as.character(segment)]) |>
+  transmute(Segment = as.character(segment),
+            Customers = fmt_n(households),
+            `Predicted return rate` = pct(predicted_return),
+            `Value measure (share of Jan to Sep spending)` = pct(spend_pct),
+            `Marketing action` = action,
+            Allocation = usd(allocation),
+            `Percent of budget` = pct(percent, 0),
+            Justification = justification) |>
+  bind_rows(tibble(Segment = "Total", Customers = fmt_n(sum(budget_table$households)),
+                   Allocation = usd(sum(budget_table$allocation)),
+                   `Percent of budget` = pct(sum(budget_table$percent), 0))) |>
+  kable(caption = "The $1,000,000 marketing allocation")
+```
+
+**1. Why each segment received its allocation.** Growth regulars receive the largest share (`r pct(bt("Growth regulars", "percent"), 0)`) because they combine a reliable return (`r pct(sv("Growth regulars", "return_rate"))`) with room to grow: they buy a median of `r sv("Growth regulars", "median_products")` products against `r sv("VIP loyal", "median_products")` for VIP loyal, a gap that household size does not explain (Part 5), so cross selling can raise their spending without paying for visits they already make. Valuable but slipping receives `r pct(bt("Valuable but slipping", "percent"), 0)`, which is the most per household (`r round(bt("Valuable but slipping", "budget_index"), 1)` times an equal amount per household), because these households were valuable and their spending fell: their July to September pace was a median of `r round(100 * sp("Valuable but slipping", "median_spend_trend"))`% of their earlier pace, and the segment's share of all spending was still down afterwards, from `r pct(sv("Valuable but slipping", "spend_pct"))` in January to September to `r pct(sv("Valuable but slipping", "holdout_spend_pct"))` in October to December. Their spending per household also fell by far the most: `r usd(rb("Valuable but slipping", "q3_per_household"))` per household from July to September against `r usd(rb("Valuable but slipping", "h1_per_quarter"))` per quarter from January to June, while the largest fall in any other segment is `r usd2(max(0, -min(segment_rebound$q3_change[segment_rebound$segment != "Valuable but slipping"])))`. Because `r pct(sv("Valuable but slipping", "return_rate"))` of them still return, an offer can still reach them when they shop. VIP loyal receives `r pct(bt("VIP loyal", "percent"), 0)` (`r round(bt("VIP loyal", "budget_index"), 1)` times an equal amount per household) to protect the segment that produces most of the spending, using recognition rather than discounts. Low engagement receives `r pct(bt("Low engagement", "percent"), 0)`. These households buy even fewer products (a median of `r sv("Low engagement", "median_products")`), but they shop a median of `r sp("Low engagement", "median_frequency")` times in nine months, spend a median of `r usd(sp("Low engagement", "median_monetary"))`, and `r pct(1 - sv("Low engagement", "return_rate"))` of them do not return, so an offer has few chances to reach them and little spending to build on. Their contact stays automated and low cost. The percentages themselves are a judgment: the data support the priorities and the reasons above, but the exact amounts depend on how strongly each segment responds to marketing, which these data cannot show. The experiment in point 6 is designed to measure it.
+
+**How the predicted probabilities are used.** The model from Part 6 is fitted on the training households and then applied to every household. Between segments, the mean predicted return rate shows where returning is already nearly certain (VIP loyal, `r pct(bt("VIP loyal", "predicted_return"))`) and where it is not (Low engagement, `r pct(bt("Low engagement", "predicted_return"))`). Inside a segment, the model sets the order of contact: households with a predicted probability below the cutoff of `r chosen_cutoff` from Part 6 are flagged as at risk and contacted first.
+
+```{r}
+#| label: risk-by-segment
+risk_by_segment |>
+  transmute(Segment = segment,
+            Households = households,
+            `Flagged as at risk` = flagged,
+            `Share flagged` = pct(flagged_pct)) |>
+  kable(caption = paste0("Households with a predicted return probability below ", chosen_cutoff))
+```
+
+The model flags `r rk("VIP loyal", "flagged")` VIP loyal households, `r rk("Growth regulars", "flagged")` Growth regulars, `r rk("Valuable but slipping", "flagged")` Valuable but slipping households, and `r rk("Low engagement", "flagged")` Low engagement households. A flag means elevated risk, not a certain loss (Part 6), so it decides who is contacted first, not who is written off.
+
+Inside a segment the model is only a rough guide (Part 6), but in every segment with flagged households, the flagged households left more often than the others: `r pct(fc("Growth regulars", TRUE, "left_rate"))` against `r pct(fc("Growth regulars", FALSE, "left_rate"))` in Growth regulars, `r pct(fc("Valuable but slipping", TRUE, "left_rate"))` against `r pct(fc("Valuable but slipping", FALSE, "left_rate"))` in Valuable but slipping, and `r pct(fc("Low engagement", TRUE, "left_rate"))` against `r pct(fc("Low engagement", FALSE, "left_rate"))` in Low engagement. Most of these households were used to fit the model. Among the test households alone the direction is the same (`r pct(fc("Growth regulars", TRUE, "test_left_rate"))` against `r pct(fc("Growth regulars", FALSE, "test_left_rate"))`, `r pct(fc("Valuable but slipping", TRUE, "test_left_rate"))` against `r pct(fc("Valuable but slipping", FALSE, "test_left_rate"))`, and `r pct(fc("Low engagement", TRUE, "test_left_rate"))` against `r pct(fc("Low engagement", FALSE, "test_left_rate"))`), but outside Low engagement it rests on very few households that left (`r fc("Growth regulars", TRUE, "test_left") + fc("Growth regulars", FALSE, "test_left")` in Growth regulars and `r fc("Valuable but slipping", TRUE, "test_left") + fc("Valuable but slipping", FALSE, "test_left")` in Valuable but slipping). Because the flag only sets the order of contact inside a segment, a wrong flag costs little.
+
+**2. Why the allocation is not equal.** An equal split by segment would give each segment `r pct(eq, 0)`. Low engagement produced `r pct(sv("Low engagement", "spend_pct"))` of spending from January to September and `r pct(sv("Low engagement", "holdout_spend_pct"))` from October to December, so an equal split would give it between `r round(eq / sv("Low engagement", "holdout_spend_pct"))` and `r round(eq / sv("Low engagement", "spend_pct"))` times its share of spending and `r round(eq / sv("Low engagement", "household_pct"), 1)` times an equal amount per household, while Growth regulars would get only `r round(eq / sv("Growth regulars", "household_pct"), 1)` times an equal amount per household. The recommended plan moves `r round(100 * (eq - bt("Low engagement", "percent")))` points of the budget from Low engagement to Growth regulars. VIP loyal and Valuable but slipping are also at `r pct(bt("VIP loyal", "percent"), 0)` in the plan, but that is not equal treatment: per household it is `r round(bt("VIP loyal", "budget_index"), 1)` times an equal amount for VIP loyal and `r round(bt("Valuable but slipping", "budget_index"), 1)` times for Valuable but slipping. An equal amount per household is not reasonable either: it would send `r pct(sv("VIP loyal", "household_pct"))` of the budget to VIP loyal households, who return anyway, and `r pct(sv("Low engagement", "household_pct"))` to Low engagement, which produces at most `r pct(max(sv("Low engagement", "spend_pct"), sv("Low engagement", "holdout_spend_pct")))` of spending. Segments differ in value, in return rate (`r pct(min(segment_value$return_rate))` to `r pct(max(segment_value$return_rate))`), and in room to grow, so equal money cannot be equally useful.
+
+**3. Why the highest predicted return group did not receive the most money.** VIP loyal has the highest predicted return rate (`r pct(bt("VIP loyal", "predicted_return"))`), but a high probability of returning is not the same as a high marketing opportunity. VIP households return at `r pct(sv("VIP loyal", "return_rate"))`, and `r vip_none_txt` that received no campaign at all returned, so most of the extra money would pay for purchases that would happen anyway.
+
+**4. Marketing action for each group.** The actions are listed in the table. They match the needs in Part 5: recognition for VIP loyal, cross selling for Growth regulars, win back offers for Valuable but slipping, and automated reminders for Low engagement.
+
+**5. Success metric.** The main metric is incremental spending per household over three months, the same length as the holdout period used in this report: the average spending of households that received the campaign minus that of a randomly held out control group in the same segment. For Valuable but slipping, a second metric is the share of households whose spending pace is back above half of their January to June pace (the threshold that defines the segment), again compared with the control group. For Low engagement, the metric is the incremental return rate.
+
+**6. How to test whether the spending caused additional purchases.** In each segment, 10% of households are chosen at random and receive no campaign. Random assignment makes the control group a fair estimate, on average, of what the treated households would have done without the campaign. After three months the two groups are compared with the tests from the A/B testing class notes. For spending, the null hypothesis is that mean spending per household is the same with and without the campaign, and the alternative is that it is higher with the campaign. For the return rate, the null hypothesis is that the two return rates are equal.
+
+```{r}
+#| label: ab-test-sketch
+#| eval: false
+# Spending per household in the three months after the campaign
+t.test(spend_treated, spend_control, alternative = "greater")
+
+# Share of households that returned
+prop.test(x = c(returned_treated, returned_control),
+          n = c(n_treated, n_control),
+          alternative = "greater", correct = FALSE)
+```
+
+The data show why a before and after comparison would not be enough. With no action from this plan, total spending from October to December was `r f2(rb("Valuable but slipping"))` times the July to September total in Valuable but slipping and `r f2(rb("Low engagement"))` times in Low engagement, against `r f2(rb("Growth regulars"))` in Growth regulars and `r f2(rb("VIP loyal"))` in VIP loyal. Both rebounds are what regression to the mean predicts (Part 5), and for Valuable but slipping the rebound also appears among the `r sr(FALSE, "households")` households that were in no campaign during those months. A campaign aimed at either segment would therefore appear to work even if it did nothing. Only the comparison with a control group can separate a campaign's effect from that rebound. Results from the first wave decide whether each segment's budget grows or shrinks in the next wave. In this sample a 10% control group in the smallest segment would be only `r round(0.1 * min(segment_value$households))` households, so the test is meant for the retailer's full customer base (assumption 1 below).
+
+## Assumptions
+
+1. The `r fmt_n(nrow(customers))` households represent the retailer's larger customer base, so the allocation is a share of the budget for each segment, not a dollar amount for these specific households. Spent only on this sample, $1,000,000 would be about `r usd(budget_total / nrow(customers))` per household, which is `r pct(budget_total / year_spend_total, 0)` of what a household spent in all of 2017 (`r usd(year_spend_total / nrow(customers))` on average), so the dollar amounts only make sense for a much larger customer base.
+2. Marketing can change spending more for Growth regulars and Valuable but slipping than for VIP loyal. The data give no sign that VIP households need campaigns to return, but the size of each segment's response is not known until the experiment is run.
+3. The cost of reaching a household is similar across segments, except that Low engagement is reached only through low cost automated channels.
+4. Behavior in 2017 is a reasonable guide to the next campaign period. The only check the data allow is inside 2017: the top `r pct(vg(top_groups, "households") / nrow(customers), 0)` of households by January to September spending still produced `r pct(vg(top_groups, "holdout_spend_pct"))` of October to December spending (the strategy figure above). The data have no second year.
+
+**What assumptions 1 and 2 mean in numbers.** The figure compares each segment's budget with what the segment spent in 2017. The first panel uses the households in the data alone. The other panels treat them as a sample of a customer base 10, 100, or 1,000 times as large, with the same mix of segments and the same spending per household. These sizes are reference points only, because the data do not give the retailer's real size.
+
+```{r}
+#| label: fig-budget-vs-spending
+#| fig-cap: "Each segment's budget as a share of what the segment spent in 2017, for the households in the data and for a customer base 10, 100, or 1,000 times as large"
+#| fig-width: 8
+#| fig-height: 5
+scale_check |>
+  mutate(size = if_else(base_multiple == 1,
+                        paste0("The ", fmt_n(base_households), " households in the data"),
+                        paste0(fmt_n(base_multiple), " times as many (", fmt_n(base_households), " households)")),
+         size = fct_inorder(size)) |>
+  ggplot(aes(x = budget_share_of_year_spend, y = fct_rev(segment))) +
+  geom_col(fill = "steelblue") +
+  geom_text(aes(label = pct2(budget_share_of_year_spend)), hjust = -0.15, size = 3.4) +
+  facet_wrap(~ size, ncol = 2, scales = "free_x") +
+  scale_x_continuous(labels = scales::percent, expand = expansion(mult = c(0, 0.2))) +
+  labs(x = "Budget as a share of what the segment spent in 2017", y = NULL) +
+  theme_minimal()
+```
+
+Each bar is also a break even point: the share of the segment's yearly spending that a campaign has to add, or keep from being lost, for those sales to equal its budget. Only part of a sale is profit and the data have no margins, so the share needed to earn the money back is larger. One year is used because the data cover one year. Against three months of spending instead of twelve, every share would be four times as high.
+
+*Assumption 1.* For the households in the data alone, the Growth regulars budget is `r pct2(bs("Growth regulars", "budget_share_of_year_spend"))` of everything the segment spent in 2017 (`r usd(bs("Growth regulars", "budget_per_household"))` per household against `r usd(bs("Growth regulars", "year_spend_per_household"))`). With a customer base 100 times as large it is `r pct2(sc("Growth regulars", 100))`, or `r usd2(sc("Growth regulars", 100, "budget_per_household"))` per household.
+
+*Assumption 2.* The four panels have the same shape, because the size of the customer base changes every bar by the same factor. At every size, the plan spends `r round(bs("Growth regulars", "per_dollar_vs_vip"), 1)` times as much per dollar of a segment's spending on Growth regulars as on VIP loyal, and `r round(bs("Valuable but slipping", "per_dollar_vs_vip"), 1)` times as much on Valuable but slipping. Per household it is `r round(bs("Growth regulars", "per_household_vs_vip"), 1)` and `r round(bs("Valuable but slipping", "per_household_vs_vip"), 1)` times as much. A budget dollar in Growth regulars therefore changes spending as much as a budget dollar in VIP loyal only if marketing moves the spending of Growth regulars by at least `r round(bs("Growth regulars", "per_dollar_vs_vip"), 1)` times as large a percentage as it moves VIP loyal spending, which is `r round(bs("Growth regulars", "per_household_vs_vip"), 1)` times as many dollars per household. Assumption 2 therefore has to hold by this margin, not only in direction. The data cannot show whether it does; the experiment in point 6 measures each segment's increase. Low engagement also receives `r round(bs("Low engagement", "per_dollar_vs_vip"), 1)` times as much as VIP loyal per dollar of its spending, because its spending is so small, but only `r round(bs("Low engagement", "per_household_vs_vip"), 1)` times as much per household.
+
+## What would improve the decision
+
+1. Results of a randomized campaign test, to measure each segment's actual response instead of assuming it.
+2. Profit margins by product. Spending is not profit, and the data have no cost or margin information, so the value measure here counts a dollar of fuel the same as a dollar of private label groceries.
+3. The cost of each marketing channel per household.
+4. Data for more than one year, to separate seasonal patterns from real changes in behavior.
 
 # Part 1: The business question
 
@@ -44,48 +352,77 @@ Every feature is computed from the observation period only, and recency is measu
 
 ## Source data
 
-The project uses the full transaction table from `get_transactions()` rather than `transactions_sample`. The sample keeps only a small part of each household's purchases, so a household could look like it did not return in the holdout period only because its holdout purchases were not sampled. The full table removes that problem.
+The project uses the full transaction table from `get_transactions()` (`r fmt_n(sample_check$full_rows)` rows) rather than `transactions_sample`, the `r fmt_n(sample_check$sample_rows)` row sample that ships with the package (`r pct(sample_check$sample_rows / sample_check$full_rows)` of the rows). The sample keeps only a small part of each household's purchases, so a household can look like it did not return only because its October to December purchases were not sampled. I checked this by applying the same definitions to the sample:
+
+```{r}
+#| label: sample-check
+sample_check |>
+  transmute(`Households active Jan to Sep in the sample` = fmt_n(households_in_sample),
+            `Return rate measured in the sample` = pct(return_rate_in_sample),
+            `Households that look lost in the sample` = fmt_n(look_lost_in_sample),
+            `Of these, returned according to the full data` = fmt_n(of_these_returned_in_full_data)) |>
+  kable(caption = "What the outcome would look like with transactions_sample")
+```
+
+In the sample only `r pct(sample_check$return_rate_in_sample)` of households appear to return, and `r fmt_n(sample_check$of_these_returned_in_full_data)` of the `r fmt_n(sample_check$look_lost_in_sample)` households that look lost in the sample (`r pct(sample_check$of_these_returned_in_full_data / sample_check$look_lost_in_sample)`) did make a purchase from October to December in the full data. A model trained on the sample would mostly learn which households were not sampled, so the full table is used.
 
 ```{r}
 #| label: data-checks
-data_checks |>
+tibble(
+  Check = c("Rows", "Households", "First purchase date", "Last purchase date",
+            "Rows dated after December 31, 2017",
+            "Rows with a sales value of zero or less",
+            "Rows with a quantity of zero or less"),
+  Value = c(fmt_n(data_checks$rows), fmt_n(data_checks$households),
+            as.character(data_checks$first_date), as.character(data_checks$last_date),
+            fmt_n(data_checks$rows_after_2017), fmt_n(data_checks$rows_nonpositive_sales),
+            fmt_n(data_checks$rows_nonpositive_quantity))
+) |>
   kable(caption = "Full transaction table before filtering")
 ```
 
-`r if (data_checks$rows_after_2017 > 0) paste0(format(data_checks$rows_after_2017, big.mark = ","), " rows fall after December 31, 2017 and are excluded so that the holdout period is exactly three months. ") else ""`Rows with a sales value or quantity of zero or less (`r format(data_checks$rows_nonpositive_sales, big.mark = ",")` with sales value of zero or less) are not purchases and are removed before any feature is computed.
+`r if (data_checks$rows_after_2017 > 0) paste0(fmt_n(data_checks$rows_after_2017), " rows fall after December 31, 2017 and are excluded so that the holdout period is exactly three months. ") else ""`Rows with a sales value or quantity of zero or less (`r fmt_n(filter_check$rows_removed)` rows in total) are removed before any feature is computed. They hold `r usd(filter_check$sales_value_removed)` of the `r usd(filter_check$sales_value_total)` in sales`r if (filter_check$same_households && filter_check$same_returned) ", and removing them changes neither the set of households nor which of them returned" else ""`. Dates are taken in the time zone stored with the timestamps (`r data_tz`), so the split between the two periods does not depend on the time zone setting of the computer that runs the code.
 
 ## Product roll up
 
 Products are rolled up in three ways using the `products` table:
 
-1. **Department.** Spending share in the six largest departments by total spending (`r paste(str_to_title(top_departments), collapse = ", ")`), with everything else grouped as Other. These shares describe what kind of shopping trip a household makes.
+1. **Department.** Spending share in the six largest departments by total spending (together `r pct(1 - department_totals$share[department_totals$dept_group == "OTHER"])` of spending), with everything else grouped as Other. These shares describe what a household spends its money on.
 2. **Product category.** The number of distinct categories a household buys measures how broad its engagement is.
 3. **Brand.** National brand versus private label: the share of spending on the store's private label brand.
+
+```{r}
+#| label: department-totals
+department_totals |>
+  transmute(`Department group` = str_to_title(dept_group),
+            `Sales value` = usd(sales_value),
+            Share = pct(share)) |>
+  kable(caption = "Sales value by department group, January to September")
+```
+
+Manufacturer was considered and not used: the products table has `r fmt_n(n_distinct(products$manufacturer_id))` manufacturers, too many to summarize a household with, while the brand column has only `r n_distinct(products$brand)` values (`r paste(sort(unique(as.character(products$brand))), collapse = " and ")`). Quantity is not rolled up at all: fuel rows record a volume rather than a number of items (the median quantity on a fuel row is `r fmt_n(quantity_check$median_quantity[quantity_check$department_group == "Fuel"])`, against `r fmt_n(quantity_check$median_quantity[quantity_check$department_group == "All other departments"])` in the other departments), so adding quantities across departments would be meaningless.
 
 ## Features
 
 ```{r}
 #| label: feature-table
 tribble(
-  ~Feature, ~Meaning, ~`Why it may matter`,
-  "recency", "Days from the last purchase to September 30", "Recent customers may be more engaged",
-  "tenure", "Days from the first purchase to September 30", "Separates new households from established ones",
-  "frequency", "Number of shopping trips (baskets)", "Repeat behavior may indicate loyalty",
-  "active_weeks", "Number of weeks with a purchase", "Regularity of shopping",
-  "monetary", "Total spending", "Historical customer value",
-  "avg_basket", "Spending per trip", "Large stock up trips versus small top up trips",
-  "items", "Total units bought", "Volume",
-  "product_diversity", "Distinct products bought", "Breadth of engagement",
-  "category_count", "Distinct product categories", "Breadth of interests",
-  "department_count", "Distinct departments", "Whole store versus narrow use",
-  "store_count", "Distinct stores visited", "Convenience versus destination shopping",
-  "promo_item_share", "Share of items bought with a retail discount", "Promotion sensitivity",
-  "coupon_item_share", "Share of items bought with a coupon", "Coupon use",
-  "discount_share", "Discounts as a share of the price before discounts", "Overall deal seeking",
-  "private_label_share", "Share of spending on private label products", "Price sensitivity",
-  "share_*", "Spending share by department", "What the household shops for",
-  "campaigns_received", "Campaigns that started by September 30 and included the household", "Past marketing exposure",
-  "family_size", "Household size (demographics, when available)", "Size of the household's needs"
+  ~Feature, ~Meaning, ~`Why it may matter`, ~`Used in`,
+  "recency", "Days from the last purchase to September 30", "Recent customers may be more engaged", "PCA, k-means, logistic (log)",
+  "frequency", "Number of shopping trips (baskets)", "Repeat behavior may indicate loyalty", "PCA, k-means, logistic (log)",
+  "monetary", "Total spending, measured as sales value (the dollars the retailer received)", "Historical customer value", "PCA, k-means, logistic (log)",
+  "avg_basket", "Spending per trip", "Distinguishes large and small purchases", "Cluster profiles",
+  "active_weeks", "Number of weeks with a purchase", "Regularity of shopping", "PCA, k-means",
+  "product_diversity", "Distinct products bought", "Breadth of engagement", "PCA, k-means (log)",
+  "category_count", "Distinct product categories", "Helps describe customer interests", "PCA, k-means",
+  "promo_item_share", "Share of purchase lines (one product in one basket) with a loyalty card discount", "How much the household buys on promotion", "PCA, k-means, logistic",
+  "coupon_item_share", "Share of purchase lines with a manufacturer coupon", "Coupon use", "PCA, k-means, logistic",
+  "private_label_share", "Share of spending on private label products", "Use of the store's own brand", "PCA, k-means, logistic",
+  "share_*", "Share of spending in each of the seven department groups", "What the household shops for", "Fuel, produce, drug store: PCA, k-means; fuel: logistic",
+  "spend_trend", "Monthly spending in July to September divided by monthly spending in January to June", "Whether spending is rising or falling", "Segment rule, logistic",
+  "campaigns_received", "Campaigns that started by September 30 and included the household", "Past marketing exposure", "Logistic",
+  "family_size, kids_count, income, age", "Demographics, available for some households (a household size of 5 or more is counted as 5)", "Helps describe spending size", "Segment description, secondary model (6.4)",
+  "tenure, department_count, store_count, discount_share", "Days since the first purchase, distinct departments, distinct stores, and discounts as a share of the shelf price", "Extra description of the household", "Kept in the table, not used in a model"
 ) |>
   kable(caption = "Customer features (observation period only)")
 ```
@@ -103,6 +440,13 @@ tibble(
   kable(caption = "One row per household active in the observation period")
 
 customers |>
+  select(household_id, recency, frequency, monetary, avg_basket,
+         products = product_diversity, spend_trend, retained) |>
+  head(5) |>
+  mutate(across(c(monetary, avg_basket, spend_trend), \(x) round(x, 2))) |>
+  kable(caption = "First five rows of the customer table (selected columns; spend_trend is blank for a household with no purchases from January to June)")
+
+customers |>
   select(recency, frequency, monetary, avg_basket, product_diversity,
          category_count, discount_share, private_label_share) |>
   pivot_longer(everything(), names_to = "feature") |>
@@ -113,4 +457,619 @@ customers |>
   kable(caption = "Distribution of the main behavioral features")
 ```
 
-`r nrow(customers)` households made at least one purchase in the observation period, and `r round(100 * mean(customers$retained), 1)`% of them returned in the holdout period. Demographics are available for only `r sum(customers$has_demographics)` of them (`r round(100 * mean(customers$has_demographics), 1)`%), so demographic variables are used to describe segments and in a secondary model, not in the main analysis, which would otherwise drop most households.
+`r fmt_n(nrow(customers))` households made at least one purchase in the observation period, and `r pct(mean(customers$retained))` of them returned in the holdout period. Demographics are available for only `r sum(customers$has_demographics)` of them (`r pct(mean(customers$has_demographics))`), so demographic variables are kept out of PCA, k-means, and the main logistic model, which would otherwise drop most households. They are used to describe the segments (Part 5) and in a secondary model on the households that have them (Part 6.4).
+
+# Part 3: PCA
+
+## Variables
+
+PCA uses `r ncol(pca_input)` behavior variables: recency, frequency, spending, and product breadth (log transformed because they are strongly right skewed: for spending the maximum is `r round(max(customers$monetary) / median(customers$monetary))` times the median), number of categories, active weeks, the promotion, coupon, and private label shares, and three department shares (fuel, produce, and drug store and general merchandise). All variables are centered and scaled, so each one enters the PCA with the same weight.
+
+Two exact redundancies are kept out. Average basket is exactly spending divided by frequency, so its log is a linear combination of two variables already included: when it is added as a thirteenth variable, the last component has a variance of `r formatC(avg_basket_last_variance, format = "f", digits = 3)`. It is still shown in the cluster profiles. The seven department shares add up to 1, so they cannot all be included. I kept three (fuel, produce, and drug store and general merchandise) and left out grocery (`r pct(department_totals$share[department_totals$dept_group == "GROCERY"])` of all spending), the two meat departments, and Other. Which three to keep is my judgment, not a result; the section on choices near the end shows how much the clusters change with other sets.
+
+The sign of a principal component is arbitrary, so PC1 is oriented to rise with spending and PC2 to rise with the private label share. This changes only the direction of the axes, not the clusters.
+
+```{r}
+#| label: pca-variance
+pca_variance |>
+  mutate(across(c(variance, proportion, cumulative), \(x) round(x, 3))) |>
+  kable(caption = "Variance explained by each principal component")
+```
+
+```{r}
+#| label: fig-scree
+#| fig-cap: "Proportion of variance explained by each component"
+#| fig-width: 7
+#| fig-height: 4
+pca_variance |>
+  mutate(component = fct_inorder(component)) |>
+  ggplot(aes(x = component, y = proportion, group = 1)) +
+  geom_col(fill = "steelblue") +
+  geom_line(aes(y = cumulative), color = "grey30") +
+  geom_point(aes(y = cumulative), color = "grey30") +
+  geom_hline(yintercept = 0.8, linetype = "dashed", color = "firebrick") +
+  scale_y_continuous(labels = scales::percent) +
+  labs(x = NULL, y = "Variance explained (bars) and cumulative (line)") +
+  theme_minimal()
+```
+
+```{r}
+#| label: pca-loadings
+pca_loadings |>
+  select(variable, PC1, PC2, PC3, PC4) |>
+  mutate(across(where(is.numeric), \(x) round(x, 2))) |>
+  arrange(desc(abs(PC1))) |>
+  kable(caption = "Loadings of the first four components")
+```
+
+```{r}
+#| label: fig-loadings
+#| fig-cap: "Loadings of PC1 and PC2"
+#| fig-width: 8
+#| fig-height: 5
+pca_loadings |>
+  select(variable, PC1, PC2) |>
+  pivot_longer(c(PC1, PC2), names_to = "component", values_to = "loading") |>
+  ggplot(aes(x = loading, y = fct_reorder(variable, loading), fill = loading > 0)) +
+  geom_col(show.legend = FALSE) +
+  facet_wrap(~ component) +
+  scale_fill_manual(values = c("firebrick", "steelblue")) +
+  labs(x = "Loading", y = NULL) +
+  theme_minimal()
+```
+
+## What the components mean
+
+**PC1 (`r pv("PC1")`% of the variance): engagement.** Frequency, spending, product breadth, number of categories, and active weeks all load between `r f2(min(pc1_engagement))` and `r f2(max(pc1_engagement))`, and recency loads `r lf("log_recency", "PC1")`. A household with a high PC1 score shops often, spends a lot, buys across many categories, and bought recently; a low score means the opposite on all of them at once. The near equal loadings show that these five measures describe one underlying behavior. The share variables load close to 0 on PC1, so engagement says little about what kind of products a household buys.
+
+**PC2 (`r pv("PC2")`%): store brands, fuel, and promotions versus produce and drug store.** Private label share (`r lf("private_label_share", "PC2")`), fuel share (`r lf("share_fuel", "PC2")`), and the share of items bought on promotion (`r lf("promo_item_share", "PC2")`) load positively, and the drug store (`r lf("share_drug_gm", "PC2")`) and produce (`r lf("share_produce", "PC2")`) shares load negatively. A high PC2 household buys store brands, fuel, and discounted items; a low PC2 household spends relatively more on produce and on drug store and general merchandise. The engagement variables load close to 0, so this is a separate dimension from how much a household shops.
+
+**PC3 (`r pv("PC3")`%): drug store versus produce.** The drug store share (`r lf("share_drug_gm", "PC3")`) and the produce share (`r lf("share_produce", "PC3")`) load in opposite directions.
+
+**PC4 (`r pv("PC4")`%): coupons and promotions.** Coupon share (`r lf("coupon_item_share", "PC4")`) and promotion share (`r lf("promo_item_share", "PC4")`) dominate.
+
+The first five components explain `r round(100 * pca_variance$cumulative[5], 1)`% of the variance, and the remaining components each explain less than `r ceiling(100 * pca_variance$proportion[6])`%.
+
+# Part 4: K-means
+
+K-means is run on the first `r n_pcs` principal component scores, the smallest number that explains at least 80% of the variance (`r round(100 * pca_variance$cumulative[n_pcs], 1)`%). The scores are uncorrelated, and the `r round(100 * (1 - pca_variance$cumulative[n_pcs]), 1)`% of the variance in the remaining components is left out. The scores are not rescaled, so each component keeps its own variance: engagement (PC1) carries `r round(100 * input_check$pc1_share_of_input)`% of the variance that k-means sees (`r f2(input_check$pc1_variance)` of `r f2(input_check$input_variance)`), because the five engagement measures and recency move together. The clusters are therefore expected to separate mainly by engagement. The choice of input changes little: k-means on the `r ncol(pca_input)` standardized variables, the other input the project allows, gives almost the same `r chosen_k` clusters (adjusted Rand index `r f2(input_check$ari_standardized_vs_scores)`). Following the class notes, every fit uses `nstart = 25`, and the main fits use `set.seed(167)`. `iter.max = 100` replaces the default limit of 10 iterations, and `r if (kmeans_warnings == 0) paste0("none of the ", kmeans_fits, " fits in this report gave a convergence warning") else paste0(kmeans_warnings, " convergence warnings were given across the ", kmeans_fits, " fits in this report")`.
+
+```{r}
+#| label: kmeans-diagnostics
+kmeans_diagnostics |>
+  mutate(across(c(variation_explained, avg_silhouette, stability_ari), \(x) round(x, 3)),
+         smallest_cluster_pct = pct(smallest_cluster_pct),
+         total_withinss = round(total_withinss)) |>
+  kable(caption = "K-means diagnostics for k = 2 to 6")
+```
+
+```{r}
+#| label: fig-kmeans-diagnostics
+#| fig-cap: "Elbow, variation explained, silhouette, and stability by k"
+#| fig-width: 7
+#| fig-height: 7
+kmeans_diagnostics |>
+  pivot_longer(c(total_withinss, variation_explained, avg_silhouette, stability_ari),
+               names_to = "diagnostic", values_to = "value") |>
+  ggplot(aes(x = k, y = value)) +
+  geom_line() +
+  geom_point(size = 2) +
+  facet_wrap(~ diagnostic, ncol = 1, scales = "free_y") +
+  labs(x = "Number of clusters, k", y = NULL) +
+  theme_minimal()
+```
+
+**Elbow.** The total within cluster sum of squares falls smoothly as k increases (by `r and_list(fmt_n(-diff(kmeans_diagnostics$total_withinss)))` for each added cluster), with no clear bend, so the elbow method alone does not pick a k.
+
+**Chosen k: `r chosen_k`.** The rule was set before looking at the cluster profiles: k must be at least 3 because the budget needs at least three different actions, every cluster must hold at least 5% of households, and the solution must be stable (mean adjusted Rand index of at least 0.8 across 10 refits with different seeds). Among the k values that pass, the one with the highest average silhouette is chosen. `r if (k_rule_met) paste0("The k values that pass are ", paste(k_candidates$k, collapse = ", "), ".") else "No k passed every condition, so the highest silhouette among k = 3 to 6 was used."` For comparison, k = 2 has an average silhouette of `r round(kd(2, "avg_silhouette"), 3)`. Larger k values fail for different reasons. At k = 4 the new cluster is `r fuel_cluster$households` households (`r pct(fuel_cluster$pct)`) defined by fuel: fuel is `r pct(fuel_cluster$fuel_share, 0)` of their spending, against `r pct(mean(customers$share_fuel), 0)` for the average household. At k = 5 a further `r coupon_cluster$households` households (`r pct(coupon_cluster$pct)`) stand out for coupon use: a coupon on `r pct(coupon_cluster$coupon_share)` of their purchase lines, against `r pct(mean(customers$coupon_item_share))` for the average household. Both solutions are stable (adjusted Rand index `r round(kd(4, "stability_ari"), 3)` and `r round(kd(5, "stability_ari"), 3)`), so these groups are reproducible, but each is too small to receive and evaluate its own campaign under the 5% rule. k = 6 is unstable (adjusted Rand index `r round(kd(6, "stability_ari"), 2)`), so different random starts give different groups. The 5% minimum is my judgment, and it decides the result: with a minimum of 3% the same rule gives k = `r mk(0.03)`, and with 2% it gives k = `r mk(0.02)`.
+
+**How strong are the clusters?** The average silhouette for k = `r chosen_k` is `r round(kd(chosen_k, "avg_silhouette"), 2)`. By the guide in the class notes (above 0.5 reasonable, 0.25 to 0.5 weak, below 0.25 little real structure), the households do not form clearly separated groups; they form a continuous cloud. The clusters are therefore used as a summary of that cloud, not as proof of natural customer types. They are perfectly reproducible (adjusted Rand index `r round(kd(chosen_k, "stability_ari"), 2)`), so the summary does not depend on the random start.
+
+```{r}
+#| label: cluster-profiles
+cluster_profiles |>
+  transmute(
+    cluster = paste("Cluster", cluster),
+    Households = fmt_n(households),
+    `Share of households` = pct(.data$pct),
+    `Median days since the last purchase` = median_recency,
+    `Median trips` = median_frequency,
+    `Median spending` = usd(median_monetary),
+    `Median basket` = usd2(median_avg_basket),
+    `Median distinct products` = median_products,
+    `Median categories` = median_categories,
+    `Items bought on promotion` = pct(promo_share),
+    `Items bought with a coupon` = pct(coupon_share),
+    `Private label share` = pct(private_label),
+    `Fuel share` = pct(fuel_share),
+    `Mean PC1 score` = f2(mean_PC1),
+    `Mean PC2 score` = f2(mean_PC2),
+    `Return rate (Oct to Dec)` = pct(return_rate),
+    `Median Oct to Dec spending` = usd(median_holdout_spend)
+  ) |>
+  flip("cluster") |>
+  kable(caption = "Cluster profiles on the original variables (clusters numbered by median spending)")
+```
+
+```{r}
+#| label: fig-clusters
+#| fig-cap: "Households on the first two components, colored by cluster"
+#| fig-width: 8
+#| fig-height: 5
+customers |>
+  ggplot(aes(x = PC1, y = PC2, color = factor(cluster))) +
+  geom_point(alpha = 0.5, size = 1) +
+  labs(color = "Cluster") +
+  theme_minimal()
+```
+
+**What the clusters are.** The clusters line up along PC1: their mean PC1 scores are `r round(cp(1, "mean_PC1"), 2)`, `r round(cp(2, "mean_PC1"), 2)`, and `r round(cp(3, "mean_PC1"), 2)`, while their mean PC2 scores differ by much less (`r round(min(cluster_profiles$mean_PC2), 2)` to `r round(max(cluster_profiles$mean_PC2), 2)`). In the original variables, cluster 1 shops a median of `r cp(1, "median_frequency")` times and spends `r usd(cp(1, "median_monetary"))` in nine months, cluster 2 `r cp(2, "median_frequency")` times and `r usd(cp(2, "median_monetary"))`, and cluster 3 `r cp(3, "median_frequency")` times and `r usd(cp(3, "median_monetary"))`. K-means has split customers into high, middle, and low engagement. The promotion share is almost the same in every cluster (`r pct(min(cluster_profiles$promo_share))` to `r pct(max(cluster_profiles$promo_share))`), so none of the three clusters is a "promotion driven" group. The closest thing to a deal driven group is the small coupon cluster that appears at k = 5.
+
+# Part 5: From clusters to business segments
+
+The clusters describe how much households shop, but a marketing plan also needs to know whether that engagement is holding. The clusters are built from nine month totals, so a household whose spending dropped sharply in the last three months can still sit in a high cluster next to steady households. The two need different actions. The business segments therefore start from the clusters and add one business rule, which is the pattern described in the class notes (a k-means cluster plus an additional rule can give a more useful decision category than the cluster alone):
+
+> A household in any cluster except the lowest whose monthly spending from July to September fell below half of its monthly spending from January to June is moved to **Valuable but slipping**.
+
+The threshold of one half was fixed before seeing how many households it would move or how those households behaved from October to December. The rule uses only observation period data, so it can be applied on September 30. This is how the segments differ from the clusters: three clusters become four segments, and `r sum(customers$slipping)` households (`r pct(mean(customers$slipping))`) are moved out of clusters 1 and 2. `r sum(customers$cluster == 1 & customers$slipping)` of them come from cluster 1, the top cluster, which confirms that nine month totals alone can hide a falling pace.
+
+```{r}
+#| label: segment-profiles
+segment_profiles |>
+  transmute(
+    segment,
+    `K-means clusters` = clusters,
+    Households = fmt_n(households),
+    `Share of households` = pct(.data$pct),
+    `Median days since the last purchase` = median_recency,
+    `Median trips` = median_frequency,
+    `Median spending` = usd(median_monetary),
+    `Median distinct products` = median_products,
+    `Median categories` = median_categories,
+    `Spend trend (Jul to Sep pace / Jan to Jun pace)` = f2(median_spend_trend),
+    `Mean PC1 score` = f2(mean_PC1),
+    `Mean PC2 score` = f2(mean_PC2),
+    `Return rate (Oct to Dec)` = pct(return_rate),
+    `Median Oct to Dec spending` = usd(median_holdout_spend),
+    `Oct to Dec pace / Jan to Sep pace (check only)` = f2(median_holdout_pace)
+  ) |>
+  flip("segment") |>
+  kable(caption = "Business segments (medians and means by segment)")
+```
+
+```{r}
+#| label: segment-by-cluster
+customers |>
+  count(cluster, segment) |>
+  pivot_wider(names_from = segment, values_from = n, values_fill = 0, names_sort = TRUE) |>
+  kable(caption = "How the business segments relate to the k-means clusters")
+```
+
+**Does the label depend on the exact threshold?** No. The table below rebuilds the slipping group with thresholds of 0.4 and 0.6. In every case the group's October to December pace (`r f2(min(threshold_check$holdout_pace_below))` to `r f2(max(threshold_check$holdout_pace_below))` of its January to September pace) stays far below that of the steady households in the same clusters (`r f2(min(threshold_check$holdout_pace_steady))` to `r f2(max(threshold_check$holdout_pace_steady))`).
+
+```{r}
+#| label: threshold-check
+threshold_check |>
+  transmute(Threshold = threshold,
+            `Households below the threshold` = households_below,
+            `Share of all households` = pct(share_of_all_households),
+            `Their Oct to Dec pace` = f2(holdout_pace_below),
+            `Oct to Dec pace of steady households` = f2(holdout_pace_steady),
+            `Their return rate` = pct(return_rate_below)) |>
+  kable(caption = "The slipping group under different thresholds (the report uses 0.5)")
+```
+
+**Checking the labels against the holdout period.** The class notes recommend comparing segments on outcomes that were not used to create them. The holdout columns were not used to build the segments, so they test whether the labels describe real behavior. Valuable but slipping households spent at a median of `r round(100 * sp("Valuable but slipping", "median_holdout_pace"))`% of their January to September pace in October to December, while VIP loyal and Growth regulars stayed at `r round(100 * sp("VIP loyal", "median_holdout_pace"))`% and `r round(100 * sp("Growth regulars", "median_holdout_pace"))`%. The return rate of the slipping households (`r pct(sp("Valuable but slipping", "return_rate"))`) is still high, so the risk is less about losing them entirely and more about losing part of their spending, which a return or no return outcome does not show.
+
+The October to December pace of the slipping households (`r round(100 * sp("Valuable but slipping", "median_holdout_pace"))`%) is higher than their July to September pace (`r round(100 * sp("Valuable but slipping", "median_q3_pace"))`% of the January to September pace), so part of the drop reversed. The retailer's own campaigns do not explain this. `r sr(TRUE, "households")` of these households were included in a campaign that ran during October to December and `r sr(FALSE, "households")` were not, and both groups recovered: the households in no campaign went from `r round(100 * sr(FALSE, "q3_pace"))`% to `r round(100 * sr(FALSE, "holdout_pace"))`% of their January to September pace, and the households in a campaign from `r round(100 * sr(TRUE, "q3_pace"))`% to `r round(100 * sr(TRUE, "holdout_pace"))`%. This is the pattern that regression to the mean predicts: households selected because of an unusually low quarter tend to move back toward their usual level. It matters for the budget, because a win back campaign aimed at this group would look successful even if it did nothing, so its effect can only be measured against a control group that receives no offer.
+
+Low engagement moved the other way. Its households spent at a median of `r round(100 * sp("Low engagement", "median_holdout_pace"))`% of their January to September pace, and the segment's share of all spending rose from `r pct(sv("Low engagement", "spend_pct"))` to `r pct(sv("Low engagement", "holdout_spend_pct"))`. This is what regression to the mean predicts in the opposite direction: a group formed from the least active households tends to move back up. The segment still stays small (a median of `r usd(sp("Low engagement", "median_holdout_spend"))` per household from October to December, against `r usd(sp("Growth regulars", "median_holdout_spend"))` for Growth regulars) and still has the lowest return rate, so the label and the low cost treatment hold.
+
+```{r}
+#| label: segment-demographics
+demo_seg <- customers |>
+  group_by(segment) |>
+  summarise(households = n(),
+            with_data = sum(has_demographics),
+            family = mean(family_size[has_demographics]),
+            kids = mean(!as.character(kids_count[has_demographics]) %in% c("0", "Unknown")),
+            income_under_50k = mean(as.character(income[has_demographics]) %in%
+                                      c("Under 15K", "15-24K", "25-34K", "35-49K")),
+            under_35 = mean(as.character(age[has_demographics]) %in% c("19-24", "25-34")),
+            .groups = "drop") |>
+  mutate(coverage = with_data / households, enough = with_data >= 30)
+
+# Segment with the highest share of households under 50K income (among those with enough data)
+demo_top <- demo_seg |> filter(enough) |> slice_max(income_under_50k, n = 1, with_ties = FALSE)
+stopifnot(demo_top$under_35 == max(demo_seg$under_35[demo_seg$enough]))
+
+demo_seg |>
+  transmute(Segment = segment,
+            `Households with demographic data` = with_data,
+            `Share of the segment` = pct(coverage, 0),
+            `Mean family size` = if_else(enough, formatC(family, format = "f", digits = 2), ""),
+            `Share with children` = if_else(enough, pct(kids, 0), ""),
+            `Share with income under 50K` = if_else(enough, pct(income_under_50k, 0), ""),
+            `Share under age 35` = if_else(enough, pct(under_35, 0), "")) |>
+  kable(caption = "Demographics by segment (left blank when fewer than 30 households have data)")
+```
+
+Demographic data cover the segments very unevenly: `r pct(demo_seg$coverage[demo_seg$segment == "VIP loyal"], 0)` of VIP loyal households have it, but only `r demo_seg$with_data[demo_seg$segment == "Low engagement"]` of the `r demo_seg$households[demo_seg$segment == "Low engagement"]` Low engagement households. The table therefore describes the engaged segments only and says nothing about Low engagement. Among the segments with at least 30 households with data, mean family size is similar (`r formatC(min(demo_seg$family[demo_seg$enough]), format = "f", digits = 2)` to `r formatC(max(demo_seg$family[demo_seg$enough]), format = "f", digits = 2)`) and the share with children ranges from `r pct(min(demo_seg$kids[demo_seg$enough]), 0)` to `r pct(max(demo_seg$kids[demo_seg$enough]), 0)`. The share with a household income under \$50K ranges from `r pct(min(demo_seg$income_under_50k[demo_seg$enough]), 0)` to `r pct(max(demo_seg$income_under_50k[demo_seg$enough]), 0)` and the share under age 35 from `r pct(min(demo_seg$under_35[demo_seg$enough]), 0)` to `r pct(max(demo_seg$under_35[demo_seg$enough]), 0)`; both are highest in `r demo_top$segment`, where only `r demo_top$with_data` households have data. On the available data the segments are therefore separated far more clearly by how households shop (median spending from `r usd(min(segment_profiles$median_monetary[segment_profiles$segment %in% demo_seg$segment[demo_seg$enough]]))` to `r usd(max(segment_profiles$median_monetary[segment_profiles$segment %in% demo_seg$segment[demo_seg$enough]]))` across the same three segments) than by who they are.
+
+```{r}
+#| label: size-gap
+# Is the gap between Growth regulars and VIP loyal explained by household size?
+size_data <- customers |>
+  filter(has_demographics, segment %in% c("VIP loyal", "Growth regulars"))
+
+size_overall <- size_data |>
+  group_by(segment) |>
+  summarise(households = n(), family = mean(family_size),
+            products = median(product_diversity), .groups = "drop")
+so <- function(seg, col) size_overall[[col]][size_overall$segment == seg]
+
+size_gap <- size_data |>
+  group_by(family_size, segment) |>
+  summarise(households = n(), products = median(product_diversity), .groups = "drop") |>
+  pivot_wider(names_from = segment, values_from = c(households, products)) |>
+  mutate(ratio = `products_Growth regulars` / `products_VIP loyal`)
+stopifnot(all(size_gap$ratio < 1))
+
+size_gap |>
+  transmute(`Family size` = if_else(family_size >= 5, "5 or more", as.character(family_size)),
+            `VIP loyal households` = `households_VIP loyal`,
+            `Growth regulars households` = `households_Growth regulars`,
+            `Median products, VIP loyal` = `products_VIP loyal`,
+            `Median products, Growth regulars` = `products_Growth regulars`) |>
+  kable(caption = "Distinct products bought from January to September, by family size (households with demographic data)")
+```
+
+Household size does not explain why Growth regulars buy less. Among households with demographic data, Growth regulars have about the same mean family size as VIP loyal (`r f2(so("Growth regulars", "family"))` against `r f2(so("VIP loyal", "family"))`) but buy a median of `r so("Growth regulars", "products")` products against `r so("VIP loyal", "products")`. At every family size they buy between `r round(100 * min(size_gap$ratio), 1)`% and `r round(100 * max(size_gap$ratio), 1)`% as many products as VIP loyal households of the same size. The gap is therefore not a matter of smaller households, which supports reading it as room to grow. Only `r so("Growth regulars", "households")` Growth regulars have demographic data, so this checks part of the segment, not all of it.
+
+```{r}
+#| label: segment-table
+tribble(
+  ~segment, ~evidence, ~needs,
+  "VIP loyal",
+  "Highest frequency and spending, bought within the last few days, steady spending pace, almost all returned",
+  paste0("Already shop here often (a median of ", sp("VIP loyal", "median_frequency"), " trips in nine months) and return with or without campaigns, so relevant offers matter more than a reason to visit"),
+  "Growth regulars",
+  "Middle frequency and spending, steady pace, high return rate, buy far fewer products and categories than VIP loyal",
+  paste0("Buy a median of ", sp("Growth regulars", "median_categories"), " categories against ", sp("VIP loyal", "median_categories"), " for VIP loyal, so there is room to add categories"),
+  "Valuable but slipping",
+  "Spent more per household than Growth regulars over nine months, but their Jul to Sep pace fell to about a third of their Jan to Jun pace",
+  paste0("Still visit (", pct(sp("Valuable but slipping", "return_rate")), " returned) but spend less, so they need a reason to bring their spending back"),
+  "Low engagement",
+  "Lowest frequency and spending, long time since the last purchase, lowest return rate",
+  paste0("Occasional trips (a median of ", sp("Low engagement", "median_frequency"), " in nine months) and low spending, so only low cost contact is justified")
+) |>
+  mutate(segment = factor(segment, levels = levels(segment_profiles$segment))) |>
+  left_join(segment_profiles |> select(segment, clusters, households, share = pct, return_rate), by = "segment") |>
+  left_join(budget_table |> select(segment, action), by = "segment") |>
+  transmute(Segment = segment,
+            Clusters = clusters,
+            Households = fmt_n(households),
+            `Share of households` = pct(share),
+            `Return rate` = pct(return_rate),
+            Evidence = evidence,
+            `Likely needs` = needs,
+            `Marketing action` = action) |>
+  kable(caption = "Segment labels, evidence, needs, and marketing actions")
+```
+
+```{r}
+#| label: segment-criteria
+tribble(
+  ~Criterion, ~Evidence,
+  "Distinct",
+  paste0("Median spending ranges from ", usd(min(segment_profiles$median_monetary)), " to ", usd(max(segment_profiles$median_monetary)),
+         " and the return rate from ", pct(min(segment_profiles$return_rate)), " to ", pct(max(segment_profiles$return_rate))),
+  "Large enough",
+  paste0("The smallest segment has ", min(segment_profiles$households), " households (", pct(min(segment_profiles$pct)), ")"),
+  "Stable",
+  paste0("The k = ", chosen_k, " clusters are the same across 10 random restarts (adjusted Rand index ", round(kd(chosen_k, "stability_ari"), 2),
+         "), and the slipping group stays well below the pace of steady households for thresholds from 0.4 to 0.6"),
+  "Interpretable",
+  "Each segment is described by two things anyone can check: how much the household shops and whether its spending is holding",
+  "Actionable",
+  "Each segment gets a different action and a different budget per household",
+  "Responsible",
+  "Segments are built from purchase behavior only; no demographic variable such as age or income decides who gets an offer"
+) |>
+  kable(caption = "Are the segments useful? The six criteria from the class notes")
+```
+
+# Part 6: Logistic regression for future return
+
+## 6.1 The prediction question
+
+Given what the company knew on September 30, what is the probability that a household makes at least one purchase between October 1 and December 31? Households are split into a training set (70%) and a test set (30%), stratified so both keep the same share of households that did not return. The class example uses a 20% test set; 30% is used here so that the test set holds `r split_share_check$test_non_returners[split_share_check$test_share == 0.30]` households that did not return instead of `r split_share_check$test_non_returners[split_share_check$test_share == 0.20]`. The model is fitted on the training set only (`r fmt_n(nrow(train_data))` households, `r sum(train_data$retained == 0)` of which did not return), and the performance measures below are computed on the test set unless stated otherwise (`r nrow(test_data)` households, `r sum(test_data$retained == 0)` of which did not return).
+
+## 6.2 Model and evaluation
+
+The base model uses the behavior variables directly: recency, frequency, and spending (log), the spending trend from Part 5, the promotion, coupon, private label, and fuel shares, and the number of campaigns received by September 30. The spending trend is capped at 3: `r sum(customers$spend_trend > 3, na.rm = TRUE)` households have a larger value, up to `r round(max(customers$spend_trend, na.rm = TRUE))`. The `r sum(model_data$new_in_q3)` households with no purchases from January to June get a trend of 1 and a flag (`new_in_q3`).
+
+```{r}
+#| label: coefficients
+base_coefficients |>
+  transmute(Term = term,
+            `Odds ratio` = formatC(estimate, format = "f", digits = 3),
+            `95% interval` = paste0(formatC(conf.low, format = "f", digits = 3), " to ",
+                                    formatC(conf.high, format = "f", digits = 3)),
+            `p value` = if_else(p.value < 0.001, "<0.001", formatC(p.value, format = "f", digits = 3))) |>
+  kable(align = "lrrr",
+        caption = "Base model on the training set: odds ratios, 95% profile likelihood intervals, and Wald p values (share variables are per percentage point)")
+```
+
+**Which customers are most likely to return?** Recency and frequency carry the prediction. Each one unit increase in log recency (for example, from 7 to about `r round(exp(1) * (7 + 1) - 1)` days since the last purchase) multiplies the odds of returning by `r round(co("log_recency"), 2)` (`r ptxt(co("log_recency", "p.value"))`), and each one unit increase in log frequency (about `r round(exp(1), 1)` times as many trips) multiplies them by `r round(co("log_frequency"), 2)` (`r ptxt(co("log_frequency", "p.value"))`). Once recency and frequency are known, spending adds nothing (odds ratio `r round(co("log_monetary"), 2)`, `r ptxt(co("log_monetary", "p.value"))`), and neither do the spending trend (`r ptxt(co("trend", "p.value"))`) or the number of campaigns received (`r ptxt(co("campaigns_received", "p.value"))`). A model with only recency and frequency has a test AUC of `r round(recency_frequency_auc, 3)`, against `r round(tm(chosen_cutoff, "auc"), 3)` for the base model, so the other `r length(all.vars(base_formula)) - 3` variables add nothing to the ranking on the test set. The base model is kept because its coefficients answer questions the budget depends on, such as whether campaigns or a falling spending trend predict leaving. The coupon share is borderline (odds ratio `r round(co("coupon_item_share"), 2)` per percentage point, `r ptxt(co("coupon_item_share", "p.value"))`) and is not relied on. The households most likely to return are therefore those who shopped recently and often, which is the VIP loyal segment (mean predicted probability `r round(segp("VIP loyal", "mean_predicted"), 3)` in the test set). That the spending trend does not predict returning fits Part 5: slipping households still come back; what they lose is spending.
+
+### Choosing the cutoff
+
+```{r}
+#| label: fig-cutoffs
+#| fig-cap: "Sensitivity, specificity, and accuracy on the test set at different cutoffs"
+#| fig-width: 8
+#| fig-height: 4.5
+test_cutoffs |>
+  select(cutoff, accuracy, sensitivity, specificity) |>
+  pivot_longer(-cutoff, names_to = "metric", values_to = "rate") |>
+  ggplot(aes(x = cutoff, y = rate, color = metric)) +
+  geom_line(linewidth = 1) +
+  geom_vline(xintercept = chosen_cutoff, linetype = "dashed") +
+  labs(x = "Probability cutoff", y = "Rate", color = "Metric") +
+  theme_minimal()
+```
+
+The cutoff is chosen on the training set as the value with the largest sensitivity plus specificity (the Youden index computed in the class code): `r chosen_cutoff`. The default cutoff of 0.5 is a poor choice here. Because `r pct(mean(customers$retained))` of households return, almost every predicted probability is above 0.5 (`r pct(mean(test_scored$predicted_probability >= 0.5))` of the test households): at 0.5 the model calls nearly everyone a returner, so accuracy is `r round(tm(0.5, "accuracy"), 3)` (predicting that everyone returns would give `r round(mean(test_data$retained), 3)`) but specificity is only `r round(tm(0.5, "specificity"), 3)`, meaning it finds almost none of the households that leave. At the chosen cutoff of `r chosen_cutoff`, the model finds `r round(100 * tm(chosen_cutoff, "specificity"))`% of the households that did not return, at the cost of flagging some returners as at risk (sensitivity `r round(tm(chosen_cutoff, "sensitivity"), 3)`). Only `r round(100 * tm(chosen_cutoff, "npv"))`% of the households it flags actually leave (negative predictive value), so a flag means "elevated risk", not "will leave". Because `r round(100 * (1 - tm(chosen_cutoff, "npv")))`% of the flagged households return anyway, the budget uses the flag only to set the order of contact, not to decide who receives an offer.
+
+```{r}
+#| label: confusion
+confusion |>
+  kable(caption = paste0("Confusion matrix on the test set (cutoff ", chosen_cutoff, ")"))
+
+test_metrics |>
+  mutate(across(where(is.numeric), \(x) round(x, 3))) |>
+  kable(caption = "Test set metrics at the default cutoff (0.5) and the chosen cutoff")
+```
+
+```{r}
+#| label: fig-roc
+#| fig-cap: "ROC curve on the test set"
+#| fig-width: 5
+#| fig-height: 5
+roc_points |>
+  arrange(false_positive_rate, true_positive_rate) |>
+  ggplot(aes(x = false_positive_rate, y = true_positive_rate)) +
+  geom_abline(linetype = "dashed", color = "grey60") +
+  geom_step(color = "steelblue", linewidth = 1) +
+  coord_equal() +
+  labs(x = "False positive rate (1 - specificity)", y = "True positive rate (sensitivity)") +
+  theme_minimal()
+```
+
+```{r}
+#| label: fig-calibration
+#| fig-cap: "Calibration: mean predicted probability against the observed return rate (test set, five groups of equal size)"
+#| fig-width: 5
+#| fig-height: 5
+calibration |>
+  ggplot(aes(x = mean_predicted, y = observed)) +
+  geom_abline(linetype = "dashed", color = "grey60") +
+  geom_line(color = "steelblue") +
+  geom_point(color = "steelblue", size = 3) +
+  coord_equal(xlim = c(min(calibration$mean_predicted, calibration$observed), 1),
+              ylim = c(min(calibration$mean_predicted, calibration$observed), 1)) +
+  labs(x = "Mean predicted probability", y = "Observed return rate") +
+  theme_minimal()
+```
+
+```{r}
+#| label: calibration-table
+calibration |>
+  mutate(across(c(mean_predicted, observed), \(x) round(x, 3))) |>
+  kable(caption = "Calibration table")
+```
+
+The test set AUC is `r round(tm(chosen_cutoff, "auc"), 3)`: a randomly chosen returner gets a higher predicted probability than a randomly chosen household that did not return `r round(100 * tm(chosen_cutoff, "auc"))`% of the time. The calibration table shows that the predicted probabilities are close to the observed return rates in every group, so the probabilities themselves, not only the ranking, can be used in the budget.
+
+**How much does this depend on the random split?** The test set has only `r sum(test_data$retained == 0)` households that did not return, so each one is worth about `r round(100 / sum(test_data$retained == 0), 1)` percentage points of specificity. To measure the uncertainty, I repeated the stratified 70/30 split `r split_summary$splits` times with other random draws and refitted the model each time. The test AUC had a mean of `r round(split_summary$mean_auc, 3)`, and 90% of the splits fell between `r round(split_summary$q05, 3)` and `r round(split_summary$q95, 3)`. The AUC reported here (`r round(split_summary$reported_auc, 3)`) `r if (split_summary$reported_auc >= split_summary$q25 && split_summary$reported_auc <= split_summary$q75) "is close to the middle of that range, so it comes from a typical split and not a lucky one" else if (split_summary$reported_auc >= split_summary$q05 && split_summary$reported_auc <= split_summary$q95) "is inside that range" else "is outside that range, so it should be read with caution"`.
+
+### Performance by segment
+
+```{r}
+#| label: segment-performance
+segment_performance |>
+  mutate(across(c(observed_rate, mean_predicted, auc, specificity), \(x) round(x, 3))) |>
+  kable(caption = "Test set performance by segment (AUC and specificity are left blank when a segment has fewer than 5 households that did not return in the test set)")
+```
+
+**The overall AUC hides weak performance inside segments.** Of the `r sum(test_data$retained == 0)` test households that did not return, `r segp("Low engagement", "non_returners")` are Low engagement households. Much of the overall AUC comes from telling segments apart: Low engagement households have a mean predicted probability of `r round(segp("Low engagement", "mean_predicted"), 2)`, the others above `r floor(100 * min(segment_performance$mean_predicted[segment_performance$segment != "Low engagement"])) / 100`. Within a segment the model ranks households less well: the AUC is `r round(segp("Low engagement", "auc"), 2)` within Low engagement and `r round(segp("Growth regulars", "auc"), 2)` within Growth regulars, against `r round(tm(chosen_cutoff, "auc"), 2)` overall. VIP loyal and Valuable but slipping have only `r segp("VIP loyal", "non_returners")` and `r segp("Valuable but slipping", "non_returners")` households that did not return in the test set, too few to evaluate. The model is therefore good at saying which segment is risky, and weaker at saying which household inside a segment will leave.
+
+## 6.3 Adding PCA scores or clusters
+
+```{r}
+#| label: model-comparison
+model_comparison |>
+  mutate(AIC = round(AIC, 1), test_auc = round(test_auc, 3)) |>
+  kable(caption = "Model comparison (AIC on the training set, AUC on the test set)")
+```
+
+```{r}
+#| label: vif
+bind_rows(vif_base |> mutate(model = "Base"),
+          vif_base_cluster |> mutate(model = "Base + cluster"),
+          vif_base_pc |> mutate(model = "Base + PC1 and PC2")) |>
+  mutate(vif = round(vif, 1)) |>
+  pivot_wider(names_from = model, values_from = vif) |>
+  kable(caption = "Variance inflation factors (above 10 is a common warning level)")
+```
+
+**Does adding PCA scores or clusters help?** No. Of the four models, the base model has the lowest AIC (`r round(mc("Base (behavior variables)", "AIC"), 1)`), and the test AUC barely changes when clusters (`r round(mc("Base + cluster", "test_auc"), 3)`) or PC1 and PC2 (`r round(mc("Base + PC1 and PC2", "test_auc"), 3)`) are added, against `r round(mc("Base (behavior variables)", "test_auc"), 3)` for the base model. A model with only the five PCA scores does about as well (`r round(mc("PCA scores only (PC1 to PC5)", "test_auc"), 3)`) with a higher AIC (`r round(mc("PCA scores only (PC1 to PC5)", "AIC"), 1)`). The PCA scores and clusters summarize behavior the base model already has: `r sum(names(pca_input) %in% all.vars(base_formula))` of the `r ncol(pca_input)` PCA inputs are in the base model, and the other `r sum(!names(pca_input) %in% all.vars(base_formula))` (product breadth, categories, active weeks, and the produce and drug store shares) measure the same engagement or the product mix. They add no useful new information.
+
+**Is there multicollinearity?** In the base model the largest VIF is `r round(max(vif_base$vif), 1)` (`r vif_base$term[which.max(vif_base$vif)]`), below the common warning level of 10; frequency and spending are correlated but usable together. Adding the cluster keeps the largest VIF at `r round(max(vif_base_cluster$vif), 1)`, still below 10. Adding PC1 and PC2 to the base model creates severe multicollinearity: the VIF of PC1 is `r round(vif_base_pc$vif[vif_base_pc$term == "PC1"], 1)` and of log spending `r round(vif_base_pc$vif[vif_base_pc$term == "log_monetary"], 1)`. PC1 is almost entirely a weighted sum of variables already in the model: the other predictors explain `r pct(1 - 1 / vif_base_pc$vif[vif_base_pc$term == "PC1"])` of its variation. The principal components are uncorrelated with each other, not with the original variables. The base model is kept for prediction, and the PCA scores and clusters are used for describing customers.
+
+## 6.4 Secondary model with demographics
+
+```{r}
+#| label: demo-return-check
+demo_return_check |>
+  mutate(return_rate = pct(return_rate)) |>
+  kable(caption = "Households with demographic data compared with all households")
+```
+
+A return model cannot be fitted on the households with demographics: only `r sum(demo_data$retained == 0)` of the `r nrow(demo_data)` did not return, and a logistic regression cannot learn who leaves from `r sum(demo_data$retained == 0)` examples. This also shows that the households with demographic data are not a random part of the customer base; they are almost all regular customers (return rate `r pct(mean(demo_data$retained))` against `r pct(mean(model_data$retained))` overall), so conclusions from them do not carry over to the least engaged households.
+
+The secondary model therefore asks a question these households can answer and that matters for long term value: **does knowing a household's demographics help predict how much it will spend from October to December, beyond its behavior?** The outcome is log(1 + October to December spending). Income and age are grouped into three levels each so that each level has enough households (the smallest has `r min(c(table(demo_data$income_group), table(demo_data$age_group)))`). The models are fitted on the same training households as before and evaluated on the test households (`r nrow(demo_test)` with demographics).
+
+```{r}
+#| label: demo-spend-models
+spend_comparison |>
+  mutate(across(where(is.numeric), \(x) round(x, 3))) |>
+  kable(caption = "Predicting October to December spending (log scale) for households with demographics")
+```
+
+`r paste0("Adding demographics to the behavior model is ", if (demo_f_p < 0.05) "" else "not ", "statistically significant (F test ", ptxt(demo_f_p), "),")` and the test R squared moves from `r round(spend_comparison$test_r2[spend_comparison$model == "Behavior only"], 3)` to `r round(spend_comparison$test_r2[spend_comparison$model == "Behavior + demographics"], 3)`. Demographics alone explain `r round(spend_comparison$test_r2[spend_comparison$model == "Demographics only"], 3)` of the variation in the test set. `r if (spend_comparison$test_r2[spend_comparison$model == "Demographics only"] < spend_comparison$test_r2[spend_comparison$model == "Behavior only"] / 2) "What a household has bought tells far more about its future spending than who it is, which supports building the segments and the budget on behavior. Demographics were not needed to decide where the budget goes." else "Demographics carry a meaningful part of the information, so they could help target offers if they were available for more households."`
+
+# Choices made in the analysis
+
+Several numbers in this report are choices, not results. The table lists them, says where each one comes from, and shows how much the results change with other values. Every check is computed by the scripts in the appendix.
+
+```{r}
+#| label: choices
+rng <- function(x, d = 2) {
+  paste0(formatC(min(x), format = "f", digits = d), " to ", formatC(max(x), format = "f", digits = d))
+}
+other_caps <- trend_cap_check |> filter(cap != 3)
+split_30 <- split_share_check |> filter(test_share == 0.30)
+split_20 <- split_share_check |> filter(test_share == 0.20)
+
+tribble(
+  ~Choice, ~Value, ~`Where it comes from`, ~`Does the result depend on it?`,
+  "Component scores used for k-means",
+  paste0(n_pcs, " (at least 80% of the variance)"),
+  "A common rule; my choice",
+  paste0("Little. With ", and_list(score_count_check$scores), " scores the clusters agree with the chosen ones at an adjusted Rand index of ", rng(score_count_check$ari), ", and with all ", ncol(pca_input), " standardized variables at ", f2(input_check$ari_standardized_vs_scores)),
+  "Department shares in the PCA",
+  "Fuel, produce, drug store and general merchandise",
+  "My judgment",
+  paste0("Somewhat. With ", nrow(share_choice_check), " other sets (all six shares except grocery; fuel, meat, drug store; fuel, other, drug store; grocery, fuel, drug store; no shares) the index is ", rng(share_choice_check$ari)),
+  "Minimum cluster size",
+  "5% of households",
+  "My judgment",
+  paste0("Yes. A minimum of 5% or 10% gives k = ", mk(0.05), ", 3% gives k = ", mk(0.03), ", and 2% gives k = ", mk(0.02)),
+  "Minimum stability",
+  "Adjusted Rand index of 0.8",
+  "My judgment",
+  paste0("No. The chosen solution has an index of ", round(kd(chosen_k, "stability_ari"), 3)),
+  "Slipping threshold",
+  "Half of the January to June pace",
+  "My judgment",
+  paste0("Little. With thresholds from 0.4 to 0.6 the group's October to December pace is ", rng(threshold_check$holdout_pace_below), ", against ", rng(threshold_check$holdout_pace_steady), " for steady households (Part 5)"),
+  "Cap on the spending trend",
+  "3",
+  "My judgment",
+  paste0("No. With a cap of 2, a cap of 5, or no cap, the p value of the trend is ", rng(other_caps$trend_p), " and the test AUC is ", rng(other_caps$test_auc, 3)),
+  "Test set share",
+  "30%",
+  "The class example uses 20%",
+  paste0("Little. A 20% test set has ", split_20$test_non_returners, " households that did not return instead of ", split_30$test_non_returners, ", and its AUC is ", round(split_20$test_auc, 3), " against ", round(split_30$test_auc, 3)),
+  "Cutoff rule",
+  "Largest sensitivity plus specificity on the training set",
+  "The Youden index computed in the class code",
+  paste0("It gives a cutoff of ", chosen_cutoff, "; the default of 0.5 is shown next to it in Part 6"),
+  "Random seeds",
+  "167 for the main fits, other seeds for the checks",
+  "167 is the seed in the class notes; the others are my choice",
+  paste0("No. The clusters are identical across 10 other seeds (index ", round(kd(chosen_k, "stability_ari"), 3), "), and across ", split_summary$splits, " other splits the test AUC is ", round(split_summary$q05, 3), " to ", round(split_summary$q95, 3), " for 90% of them"),
+  "Smallest group shown in a table",
+  "30 households; 5 households that did not return for an AUC",
+  "30 is the rule of thumb in the class notes; 5 is my judgment",
+  "No. It only decides which cells are left blank",
+  "Departments kept by name",
+  "The six largest",
+  "My choice",
+  paste0("They cover ", pct(1 - department_totals$share[department_totals$dept_group == "OTHER"]), " of spending"),
+  "Income and age groups",
+  "Three levels each",
+  "My choice",
+  paste0("The smallest level has ", min(c(table(demo_data$income_group), table(demo_data$age_group))), " households; demographics add nothing with these groups (Part 6.4)"),
+  "Warning level for a VIF",
+  "10",
+  "A common rule of thumb, not from the class notes",
+  paste0("No. The base model is below it (", round(max(vif_base$vif), 1), ") and the model with PC1 and PC2 is far above it (", round(max(vif_base_pc$vif), 1), ")"),
+  "Control group in the experiment",
+  "10% of each segment",
+  "My planning choice",
+  "It is not a result; the share can be set again when the campaign is planned",
+  "Groups in the strategy figure",
+  "Ten groups of equal size by January to September spending",
+  "My choice",
+  "No. The groups only describe where spending and churn are; no number in the plan is computed from them",
+  "Customer base sizes in the assumptions figure",
+  "1, 10, 100, and 1,000 times the households in the data",
+  "My reference points; the data do not give the retailer's size",
+  "They are not results. The segments keep the same position relative to each other at every size",
+  "Spending that each budget is compared with",
+  "One year (2017)",
+  "The data cover one year",
+  "Against three months of spending every share would be four times as high",
+  "Budget shares",
+  paste(paste(budget_table$segment, pct(budget_table$percent, 0)), collapse = ", "),
+  "My judgment from the evidence in this report",
+  "It is the recommendation itself; the experiment is meant to revise it"
+) |>
+  kable(caption = "Choices made in the analysis and how much the results depend on them")
+```
+
+# Answers to the project questions
+
+1. **What does PC1 represent?** Overall engagement. Frequency, spending, product breadth, categories, and active weeks all load between `r f2(min(pc1_engagement))` and `r f2(max(pc1_engagement))`, and recency loads `r lf("log_recency", "PC1")`.
+2. **Why k = `r chosen_k`?** `r if (k_rule_met && nrow(k_candidates) == 1) "It was the only k that met the rule set in advance" else "It had the highest average silhouette among the k values that met the rule set in advance"`: at least three groups for three different actions, every cluster at least 5% of households, and stable across random starts.
+3. **How do the business segments differ from the clusters?** The clusters measure how much households shop. The segments add whether that is holding: `r sum(customers$slipping)` households with a falling spending pace are moved out of clusters 1 and 2 into Valuable but slipping.
+4. **Most valuable and most growth?** VIP loyal is the most valuable (`r pct(sv("VIP loyal", "spend_pct"))` of spending). Growth regulars have the most growth opportunity: they return reliably (`r pct(sv("Growth regulars", "return_rate"))`) but buy a median of `r sv("Growth regulars", "median_products")` products against `r sv("VIP loyal", "median_products")` for VIP loyal. Low engagement buys even fewer (`r sv("Low engagement", "median_products")`) but shops a median of `r sp("Low engagement", "median_frequency")` times in nine months, so there is little to build on.
+5. **Who is most likely to return?** Households that shopped recently and often, which is mostly VIP loyal.
+6. **Why not spend the most on the highest predicted return?** They return anyway: `r pct(sv("VIP loyal", "return_rate"))` of VIP loyal households returned, including `r vip_none_txt` that received no campaign at all.
+7. **Why not an equal split?** Segments differ in value (`r pct(min(segment_value$spend_pct))` to `r pct(max(segment_value$spend_pct))` of spending), in return rate, and in room to grow.
+8. **Assumptions?** Listed in the Assumptions section above, with a figure of what the first two mean in numbers.
+9. **What would improve the decision?** A randomized test, product margins, channel costs, and more than one year of data.
+10. **What experiment?** A random 10% control group in each segment, compared with `t.test()` for spending and `prop.test()` for return.
+
+# Appendix: analysis code
+
+A hidden chunk at the top of this report runs the four scripts below in this order. They are shown here so the whole analysis can be read in one place. They are not run again.
+
+## R/01_build_customer_data.R
+
+```{r}
+#| label: appendix-01
+#| echo: false
+#| results: asis
+cat("```r\n", paste(readLines("R/01_build_customer_data.R", warn = FALSE), collapse = "\n"), "\n```\n", sep = "")
+```
+
+## R/02_pca_kmeans.R
+
+```{r}
+#| label: appendix-02
+#| echo: false
+#| results: asis
+cat("```r\n", paste(readLines("R/02_pca_kmeans.R", warn = FALSE), collapse = "\n"), "\n```\n", sep = "")
+```
+
+## R/03_logistic.R
+
+```{r}
+#| label: appendix-03
+#| echo: false
+#| results: asis
+cat("```r\n", paste(readLines("R/03_logistic.R", warn = FALSE), collapse = "\n"), "\n```\n", sep = "")
+```
+
+## R/04_budget.R
+
+```{r}
+#| label: appendix-04
+#| echo: false
+#| results: asis
+cat("```r\n", paste(readLines("R/04_budget.R", warn = FALSE), collapse = "\n"), "\n```\n", sep = "")
+```

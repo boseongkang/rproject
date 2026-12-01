@@ -1,0 +1,9 @@
+segment,campaign,households,return_rate
+VIP loyal,At least one campaign,908,0.9955947136563876
+VIP loyal,No campaign,34,1
+Growth regulars,At least one campaign,395,0.9721518987341772
+Growth regulars,No campaign,364,0.9752747252747253
+Valuable but slipping,At least one campaign,222,0.9504504504504504
+Valuable but slipping,No campaign,68,0.9264705882352942
+Low engagement,At least one campaign,33,0.8484848484848485
+Low engagement,No campaign,422,0.7725118483412322

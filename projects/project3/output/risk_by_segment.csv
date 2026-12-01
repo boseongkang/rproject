@@ -1,0 +1,5 @@
+segment,households,flagged,flagged_pct,did_not_return,did_not_return_flagged
+VIP loyal,942,0,0,4,0
+Growth regulars,759,72,0.09486166007905138,20,7
+Valuable but slipping,290,51,0.17586206896551723,16,9
+Low engagement,455,352,0.7736263736263737,101,95

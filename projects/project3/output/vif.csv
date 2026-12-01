@@ -1,0 +1,35 @@
+term,vif,model
+log_recency,2.0329706796069016,Base
+log_frequency,5.3387549086114,Base
+log_monetary,4.693643027286595,Base
+trend,1.2080052592142494,Base
+new_in_q3,1.1162535548408774,Base
+promo_item_share,1.188890340513992,Base
+coupon_item_share,1.088353273138868,Base
+private_label_share,1.7348024986329345,Base
+share_fuel,1.5573177456879976,Base
+campaigns_received,1.9323806180967904,Base
+log_recency,2.198121265465411,Base + cluster
+log_frequency,5.766297419338402,Base + cluster
+log_monetary,5.947006597256476,Base + cluster
+trend,1.2097540354595857,Base + cluster
+new_in_q3,1.1214686494796036,Base + cluster
+promo_item_share,1.1969033585464803,Base + cluster
+coupon_item_share,1.0999754696036395,Base + cluster
+private_label_share,1.749625836549029,Base + cluster
+share_fuel,1.6146739018752356,Base + cluster
+campaigns_received,2.179590854314308,Base + cluster
+cluster2,2.939324242444183,Base + cluster
+cluster3,5.915927391090982,Base + cluster
+log_recency,3.793576091007603,Base + PC1 and PC2
+log_frequency,13.793836913034648,Base + PC1 and PC2
+log_monetary,23.567733031238195,Base + PC1 and PC2
+trend,1.2133622896382246,Base + PC1 and PC2
+new_in_q3,1.120999272027883,Base + PC1 and PC2
+promo_item_share,4.458165293832268,Base + PC1 and PC2
+coupon_item_share,1.3675712169840937,Base + PC1 and PC2
+private_label_share,7.567279369932327,Base + PC1 and PC2
+share_fuel,5.5495838395015475,Base + PC1 and PC2
+campaigns_received,2.18966000306971,Base + PC1 and PC2
+PC1,70.75884712202945,Base + PC1 and PC2
+PC2,23.41639664310345,Base + PC1 and PC2

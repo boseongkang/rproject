@@ -14,8 +14,8 @@ feature_end <- as_date("2017-09-30")
 holdout_start <- as_date("2017-10-01")
 holdout_end <- as_date("2017-12-31")
 
-# Full transactions (1,469,307 rows). get_transactions() downloads them from
-# the package's GitHub repository, so the result is cached in data/.
+# Full transaction table. get_transactions() downloads it from the package's
+# GitHub repository, so the result is cached in data/.
 transactions_file <- "data/transactions_full.rds"
 if (file.exists(transactions_file)) {
   transactions <- readRDS(transactions_file)
@@ -24,10 +24,16 @@ if (file.exists(transactions_file)) {
   saveRDS(transactions, transactions_file, compress = "xz")
 }
 
-transactions <- transactions |>
-  mutate(purchase_date = as_date(transaction_timestamp))
+# The time zone is read from the timestamps themselves. Dates are taken in
+# that zone, so the split into periods does not depend on the time zone
+# setting of the computer that runs the code.
+data_tz <- attr(transactions$transaction_timestamp, "tzone")[1]
+stopifnot(is.character(data_tz), nzchar(data_tz))
 
-# Data checks reported in the report
+transactions <- transactions |>
+  mutate(purchase_date = as_date(transaction_timestamp, tz = data_tz))
+
+# Data checks shown in the report
 data_checks <- tibble(
   rows = nrow(transactions),
   households = n_distinct(transactions$household_id),
@@ -49,13 +55,45 @@ purchases <- transactions |>
 feature_purchases <- purchases |> filter(purchase_date <= feature_end)
 holdout_purchases <- purchases |> filter(purchase_date >= holdout_start)
 
-# Product roll up: share of spending in the largest departments
+# Does the filter matter? Sales value held by the removed rows, and whether
+# counting every row would change which households are active in each period.
+removed_rows <- transactions$sales_value <= 0 | transactions$quantity <= 0
+active_all_rows <- unique(transactions$household_id[transactions$purchase_date <= feature_end])
+returned_all_rows <- intersect(
+  active_all_rows,
+  transactions$household_id[transactions$purchase_date >= holdout_start]
+)
+filter_check <- tibble(
+  rows_removed = sum(removed_rows),
+  sales_value_removed = round(sum(transactions$sales_value[removed_rows]), 2),
+  sales_value_total = round(sum(transactions$sales_value), 2),
+  same_households = setequal(active_all_rows, unique(feature_purchases$household_id)),
+  same_returned = setequal(returned_all_rows,
+                           intersect(feature_purchases$household_id, holdout_purchases$household_id))
+)
+
+# Quantity is not comparable across departments: fuel rows record a volume,
+# not a number of items. Quantity is therefore not summed into a feature.
+quantity_check <- feature_purchases |>
+  mutate(department_group = if_else(!is.na(department) & department == "FUEL",
+                                    "Fuel", "All other departments")) |>
+  group_by(department_group) |>
+  summarise(rows = n(), median_quantity = median(quantity), .groups = "drop")
+
+# Product roll up: share of sales value in the largest departments
 top_departments <- feature_purchases |>
   filter(!is.na(department)) |>
   group_by(department) |>
   summarise(spend = sum(sales_value), .groups = "drop") |>
   slice_max(spend, n = 6) |>
   pull(department)
+
+department_totals <- feature_purchases |>
+  mutate(dept_group = if_else(department %in% top_departments, department, "OTHER")) |>
+  group_by(dept_group) |>
+  summarise(sales_value = sum(sales_value), .groups = "drop") |>
+  mutate(share = sales_value / sum(sales_value)) |>
+  arrange(desc(share))
 
 department_shares <- feature_purchases |>
   mutate(dept_group = if_else(department %in% top_departments, department, "OTHER")) |>
@@ -79,18 +117,27 @@ behavior <- feature_purchases |>
     active_weeks = n_distinct(week),
     monetary = sum(sales_value),
     avg_basket = monetary / frequency,
-    items = sum(quantity),
     product_diversity = n_distinct(product_id),
     category_count = n_distinct(product_category, na.rm = TRUE),
     department_count = n_distinct(department, na.rm = TRUE),
     store_count = n_distinct(store_id),
+    # A purchase line is one product in one basket
     promo_item_share = mean(retail_disc != 0),
     coupon_item_share = mean(coupon_disc != 0),
-    discount_share = sum(abs(retail_disc) + abs(coupon_disc)) /
-      (monetary + sum(abs(retail_disc) + abs(coupon_disc))),
+    # Share of the shelf price the household did not pay. In this package the
+    # discounts are positive numbers: the shelf price is the sales value plus
+    # the loyalty card discount and the coupon match, and the household's
+    # savings are those two plus the manufacturer coupon.
+    discount_share = sum(retail_disc + coupon_match_disc + coupon_disc) /
+      sum(sales_value + retail_disc + coupon_match_disc),
     private_label_share = sum(sales_value[brand == "Private"], na.rm = TRUE) / monetary,
+    # Spending trend inside the feature period: monthly pace in Jul to Sep
+    # divided by the monthly pace in Jan to Jun (below 1 = slowing down)
+    h1_spend = sum(sales_value[purchase_date < as_date("2017-07-01")]),
+    q3_spend = monetary - h1_spend,
     .groups = "drop"
-  )
+  ) |>
+  mutate(spend_trend = if_else(h1_spend > 0, (q3_spend / 3) / (h1_spend / 6), NA_real_))
 
 # Campaigns that started by the end of the feature period
 campaigns_received <- campaigns |>
@@ -100,7 +147,8 @@ campaigns_received <- campaigns |>
 
 # Outcome: at least one purchase in the holdout period
 returned <- holdout_purchases |>
-  distinct(household_id) |>
+  group_by(household_id) |>
+  summarise(holdout_spend = sum(sales_value), .groups = "drop") |>
   mutate(retained = 1L)
 
 customers <- behavior |>
@@ -111,9 +159,35 @@ customers <- behavior |>
   mutate(
     campaigns_received = replace_na(campaigns_received, 0L),
     retained = replace_na(retained, 0L),
+    # holdout_spend is used only to check segment value, never as a model input
+    holdout_spend = replace_na(holdout_spend, 0),
     has_demographics = !is.na(household_size),
     family_size = parse_number(as.character(household_size))
   )
 
+# What would the outcome look like with transactions_sample, the sample of
+# rows that ships with the package? Same definitions, sample rows only.
+sample_households <- transactions_sample |>
+  mutate(purchase_date = as_date(transaction_timestamp, tz = data_tz)) |>
+  filter(sales_value > 0, quantity > 0) |>
+  group_by(household_id) |>
+  summarise(in_feature = any(purchase_date <= feature_end),
+            in_holdout = any(purchase_date >= holdout_start & purchase_date <= holdout_end),
+            .groups = "drop") |>
+  filter(in_feature) |>
+  left_join(customers |> select(household_id, retained), by = "household_id")
+
+sample_check <- tibble(
+  sample_rows = nrow(transactions_sample),
+  full_rows = nrow(transactions),
+  households_in_sample = nrow(sample_households),
+  return_rate_in_sample = mean(sample_households$in_holdout),
+  look_lost_in_sample = sum(!sample_households$in_holdout),
+  of_these_returned_in_full_data = sum(!sample_households$in_holdout &
+                                         sample_households$retained == 1, na.rm = TRUE)
+)
+
 saveRDS(customers, "data/customers.rds", compress = "xz")
 write_csv(data_checks, "output/data_checks.csv")
+write_csv(filter_check, "output/filter_check.csv")
+write_csv(sample_check, "output/sample_check.csv")
